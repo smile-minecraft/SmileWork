@@ -133,6 +133,22 @@ describe("伺服器說明", () => {
 });
 
 describe("worker 的 tools/list 預算", () => {
+  test("work_create 與 work_update 的 schema 提供驗證閘門欄位", async () => {
+    await withProfile("worker", async (client) => {
+      const listed = await client.listTools();
+      const byName = new Map(listed.tools.map((tool) => [tool.name, tool]));
+      const propertiesOf = (name: string): string[] =>
+        Object.keys((byName.get(name)?.inputSchema.properties ?? {}) as Record<string, unknown>);
+
+      expect(propertiesOf("work_create")).toEqual(
+        expect.arrayContaining(["workType", "requireRepro", "maxVerifyAttempts"]),
+      );
+      expect(propertiesOf("work_update")).toEqual(
+        expect.arrayContaining(["workType", "requireRepro", "maxVerifyAttempts"]),
+      );
+    });
+  });
+
   test("序列化後的 tools/list 在 3000 token 以內", async () => {
     await withProfile("worker", async (client) => {
       const listed = await client.listTools();

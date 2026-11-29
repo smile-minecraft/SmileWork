@@ -19,6 +19,7 @@ export const WORK_ERROR_CODES = {
   workNotFound: "WORK_NOT_FOUND",
   versionConflict: "VERSION_CONFLICT",
   acceptanceIncomplete: "ACCEPTANCE_INCOMPLETE",
+  acceptanceFrozen: "ACCEPTANCE_FROZEN",
   evidenceRequired: "EVIDENCE_REQUIRED",
   reviewRequired: "REVIEW_REQUIRED",
   reviewStale: "REVIEW_STALE",
@@ -26,6 +27,7 @@ export const WORK_ERROR_CODES = {
   serverEvidenceRequired: "SERVER_EVIDENCE_REQUIRED",
   serverEvidenceFailed: "SERVER_EVIDENCE_FAILED",
   serverEvidenceStale: "SERVER_EVIDENCE_STALE",
+  reproEvidenceRequired: "REPRO_EVIDENCE_REQUIRED",
   diffHygieneFailed: "DIFF_HYGIENE_FAILED",
   scopeViolation: "SCOPE_VIOLATION",
   dependencyNotDone: "DEPENDENCY_NOT_DONE",
@@ -54,6 +56,8 @@ export interface EvidenceReference {
    * null 表示記錄時無法取得指紋，在 git repo 內不算新鮮。
    */
   treeFingerprint?: string | null;
+  /** 伺服器執行驗證時使用的完整指令；重現鏈要求先失敗與後通過是同一條指令。 */
+  command?: string | null;
   summary?: string;
   outputPath?: string | null;
   createdAt?: string;
@@ -103,6 +107,7 @@ const CODE_PRIORITY: Record<string, number> = {
   SERVER_EVIDENCE_REQUIRED: 6,
   SERVER_EVIDENCE_FAILED: 6,
   SERVER_EVIDENCE_STALE: 6,
+  REPRO_EVIDENCE_REQUIRED: 6,
   DIFF_HYGIENE_FAILED: 6,
   SCOPE_VIOLATION: 6,
   WORK_NOT_FOUND: 7,
@@ -542,6 +547,124 @@ export function serverEvidenceIssues(
 const MAX_REPORTED_FINDINGS = 20;
 const MAX_REPORTED_PATHS = 50;
 
+/** ruling 的 decision 或 rationale 提到指定關鍵字就視為豁免，大小寫不敏感。 */
+export function rulingMentions(rulings: readonly RulingText[], needle: string): boolean {
+  const target = needle.toLowerCase();
+  return rulings.some((ruling) =>
+    `${ruling.decision}\n${ruling.rationale}`.toLowerCase().includes(target),
+  );
+}
+
+/** 重現鏈的豁免關鍵字；寫在 ruling 的 decision 或 rationale 即可放行。 */
+export const REPRO_OVERRIDE_EXEMPTION = "repro-override";
+
+/** 驗收條件凍結的解鎖關鍵字；寫在 ruling 的 decision 或 rationale 才放行變更。 */
+export const ACCEPTANCE_CHANGE_KEYWORD = "acceptance-change";
+
+export type ReproGateReason =
+  | "missing-failing-evidence"
+  | "no-matching-pass"
+  | "unchanged-tree";
+
+export interface ReproGateOptions {
+  /** 用在訊息裡的動作，例如「送審」或「結案」。 */
+  action: string;
+  /** 工作區 git 狀態；不是 git repo 或沒有快照時只檢查指令與先後順序。 */
+  git: GitWorkspaceState | null;
+}
+
+/** 可用的失敗證據：伺服器簽發、未逾時、結束碼非 0。 */
+function isReproFailure(item: EvidenceReference): boolean {
+  return item.serverIssued && !item.timedOut && item.exitCode !== null && item.exitCode !== 0;
+}
+
+/** 可用的通過證據：伺服器簽發、未逾時、結束碼 0。 */
+function isReproPass(item: EvidenceReference): boolean {
+  return item.serverIssued && !item.timedOut && item.exitCode === 0;
+}
+
+function sameVerificationCommand(left: EvidenceReference, right: EvidenceReference): boolean {
+  const command = left.command?.trim();
+  return command !== undefined && command !== "" && command === right.command?.trim();
+}
+
+/** 在 git repo 內要求失敗與通過證據的工作區指紋不同，代表程式碼真的改過。 */
+function reproTreeChanged(
+  failure: EvidenceReference,
+  pass: EvidenceReference,
+  git: GitWorkspaceState | null,
+): boolean {
+  if (git?.isGitRepo !== true) return true;
+  if (typeof failure.treeFingerprint !== "string" || typeof pass.treeFingerprint !== "string") {
+    return false;
+  }
+  return failure.treeFingerprint !== pass.treeFingerprint;
+}
+
+const REPRO_MESSAGES: Record<ReproGateReason, string> = {
+  "missing-failing-evidence":
+    "requireRepro 開啟：還沒有伺服器簽發的失敗證據（exitCode 非 0、非逾時）。",
+  "no-matching-pass": "requireRepro 開啟：失敗證據之後沒有同一條指令通過的伺服器證據。",
+  "unchanged-tree":
+    "requireRepro 開啟：失敗與通過證據的工作區指紋相同，程式碼沒有被改過，不能算重現。",
+};
+
+/**
+ * Red-Green 驗證鏈：requireRepro 的工作在送審與結案前，必須有同一條指令
+ * 先失敗、改過程式碼後再通過的伺服器證據；ruling 寫明 repro-override 可豁免。
+ */
+export function reproEvidenceIssues(
+  requireRepro: boolean,
+  evidence: readonly EvidenceReference[],
+  rulings: readonly RulingText[],
+  options: ReproGateOptions,
+): GateIssue[] {
+  if (!requireRepro) return [];
+  if (rulingMentions(rulings, REPRO_OVERRIDE_EXEMPTION)) return [];
+
+  const failingCommands = new Set<string>();
+  const passingCommands = new Set<string>();
+  let sawUnchangedTree = false;
+
+  for (let index = 0; index < evidence.length; index++) {
+    const failure = evidence[index]!;
+    if (!isReproFailure(failure)) continue;
+    const command = failure.command?.trim();
+    if (command) failingCommands.add(command);
+    for (let later = index + 1; later < evidence.length; later++) {
+      const pass = evidence[later]!;
+      if (!isReproPass(pass)) continue;
+      const passCommand = pass.command?.trim();
+      if (passCommand) passingCommands.add(passCommand);
+      if (!sameVerificationCommand(failure, pass)) continue;
+      if (reproTreeChanged(failure, pass, options.git)) return [];
+      sawUnchangedTree = true;
+    }
+  }
+
+  const reason: ReproGateReason =
+    failingCommands.size === 0
+      ? "missing-failing-evidence"
+      : sawUnchangedTree
+        ? "unchanged-tree"
+        : "no-matching-pass";
+
+  return [
+    {
+      code: WORK_ERROR_CODES.reproEvidenceRequired,
+      message: REPRO_MESSAGES[reason],
+      nextAction: `先執行 verify_run 留下失敗證據，修正後用相同的 runner／script／args 再跑一次取得 exitCode 0 的證據（工作區指紋必須改變），再${options.action}；確實無法在本機重現時，用 work_update 的 ruling 證據寫明理由，並在 decision 或 rationale 寫出 ${REPRO_OVERRIDE_EXEMPTION}。`,
+      data: {
+        requireRepro: true,
+        reason,
+        action: options.action,
+        failingCommands: [...failingCommands],
+        passingCommands: [...passingCommands],
+      },
+    },
+  ];
+}
+
 /** diff 衛生與 scopePaths 閘門；不是 git repo 時不檢查。 */
 export function diffHygieneIssues(
   workspace: WorkspaceSnapshot | null | undefined,
@@ -684,6 +807,15 @@ export function evaluateCompletionGates(input: CompletionGateInput): GateIssue[]
     );
     issues.push(...diffHygieneIssues(input.workspace, input.work.scopePaths, input.rulings ?? []));
   }
+
+  issues.push(
+    ...reproEvidenceIssues(
+      input.work.requireRepro,
+      input.evidence,
+      input.rulings ?? [],
+      { action: "結案", git: input.workspace?.git ?? null },
+    ),
+  );
   return issues;
 }
 

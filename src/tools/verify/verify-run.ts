@@ -31,6 +31,7 @@ export const tool = defineTool({
     "直接 runner（pytest／cargo／gradle／swift）的 script 可省略或填 test；測試目標與旗標放進 args。",
     "cwd 必須在專案內；參數指向專案外的既有路徑、非白名單旗標與未知 runner 都會被拒絕。",
     "完整輸出寫到 outputPath；回應只帶 stdout／stderr 尾端、outputTail 與 errorHighlights，以及工作區的 gitHead 與 treeFingerprint。",
+    "失敗時回傳決定性 errorSignature；同一工作連續 3 次相同錯誤且改過程式碼，或達到 maxVerifyAttempts 時會熔斷並把 in_progress 工作轉成 blocked（data.loopBreaker）。",
   ].join("\n"),
   domain: "verify",
   inputSchema,
@@ -83,7 +84,14 @@ export const tool = defineTool({
       });
 
       const { stdout, stderr, ...rest } = result;
-      return ok(evidence.summary, {
+      const loopBreaker = evidence.loopBreaker;
+      const summary =
+        loopBreaker === null
+          ? evidence.summary
+          : `${evidence.summary}；已觸發熔斷（${loopBreaker.reason ?? "unknown"}）${
+              loopBreaker.statusChanged ? "，工作已轉為 blocked" : ""
+            }`;
+      return ok(summary, {
         workId: work.work_id,
         projectId: project.projectId,
         policy: "restricted-verification-v1",
@@ -94,6 +102,8 @@ export const tool = defineTool({
         treeFingerprint: evidence.treeFingerprint,
         workingTreeClean: evidence.workingTreeClean,
         serverIssued: true,
+        ...(evidence.errorSignature === null ? {} : { errorSignature: evidence.errorSignature }),
+        ...(loopBreaker === null ? {} : { loopBreaker }),
         evidence,
       });
     } catch (error) {

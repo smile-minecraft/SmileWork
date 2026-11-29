@@ -3,6 +3,7 @@ import type { ZodType } from "zod";
 import {
   ALLOWED_TRANSITIONS,
   canTransition,
+  WORK_TYPES,
   type AcceptanceResults,
   type Actor,
   type ProjectContext,
@@ -12,6 +13,7 @@ import {
   type WorkResolution,
   type WorkReview,
   type WorkStatus,
+  type WorkType,
 } from "../domain/index.ts";
 import { updateVersionedRow } from "../db/optimistic.ts";
 import { withImmediateTransaction } from "../db/transaction.ts";
@@ -39,7 +41,11 @@ import {
 import {
   diffHygieneIssues,
   primaryIssue,
+  reproEvidenceIssues,
+  rulingMentions,
   serverEvidenceIssues,
+  ACCEPTANCE_CHANGE_KEYWORD,
+  REPRO_OVERRIDE_EXEMPTION,
   type GateIssue,
   type WorkspaceSnapshot,
 } from "./gates.ts";
@@ -55,6 +61,7 @@ export const WORK_ERROR_CODES = {
   invalidTransition: "INVALID_TRANSITION",
   idempotencyConflict: "IDEMPOTENCY_CONFLICT",
   workAlreadyClaimed: "WORK_ALREADY_CLAIMED",
+  acceptanceFrozen: "ACCEPTANCE_FROZEN",
 } as const;
 
 /** work_update 回應中每筆證據 output 的字元上限；完整內容留在資料庫，work_get 會回傳。 */
@@ -76,6 +83,12 @@ export interface WorkView {
   status: WorkStatus;
   resolution: WorkResolution | null;
   risk: RiskLevel | null;
+  /** 工作類型；舊資料為 null。 */
+  workType: WorkType | null;
+  /** 送審與結案是否要求先有失敗證據、修正後再通過。 */
+  requireRepro: boolean;
+  /** 驗證失敗次數上限；null 代表不設限。 */
+  maxVerifyAttempts: number | null;
   priority: string;
   labels: string[];
   owner: string;
@@ -130,6 +143,9 @@ interface WorkRow {
   scope_paths: string;
   acceptance: string;
   risk: string | null;
+  work_type: string | null;
+  require_repro: number;
+  max_verify_attempts: number | null;
   review: string | null;
   reviewed_version: number | null;
   acceptance_results: string | null;
@@ -226,6 +242,9 @@ function toWorkView(row: WorkRow, dependsOn: string[], labels: string[]): WorkVi
     status: row.status as WorkStatus,
     resolution: row.resolution as WorkResolution | null,
     risk: row.risk as RiskLevel | null,
+    workType: row.work_type as WorkType | null,
+    requireRepro: row.require_repro === 1,
+    maxVerifyAttempts: row.max_verify_attempts,
     priority: row.priority,
     labels,
     owner: row.owner,
@@ -394,6 +413,15 @@ export function renderWorkBrief(
   if (work.risk !== null) lines.push(`- 風險：${work.risk}`);
   if (work.parentId !== null) lines.push(`- 上層：${work.parentId}`);
   if (work.labels.length > 0) lines.push(`- 標籤：${work.labels.join("、")}`);
+  if (work.workType !== null || work.requireRepro) {
+    const typeLabel = work.workType ?? "未分類";
+    lines.push(
+      `- 工作類型：${typeLabel}${work.requireRepro ? "（需要先失敗後通過的驗證證據）" : ""}`,
+    );
+  }
+  if (work.maxVerifyAttempts !== null) {
+    lines.push(`- 驗證失敗上限：${work.maxVerifyAttempts} 次（連續或累計）會自動轉 blocked`);
+  }
   if (work.baseCommit !== null) {
     lines.push(
       `- 審查範圍：\`git diff ${work.baseCommit}\`（工作建立時的 HEAD ${work.baseCommit.slice(0, 12)}）`,
@@ -849,8 +877,33 @@ export interface CreateWorkInput {
   priority: WorkPriority;
   risk: RiskLevel;
   labels: string[];
+  workType?: WorkType | null;
+  requireRepro?: boolean;
+  maxVerifyAttempts?: number | null;
   owner?: string;
   idempotencyKey?: string;
+}
+
+function normalizeWorkType(value: WorkType | null | undefined): WorkType | null {
+  if (value === undefined || value === null) return null;
+  if (!WORK_TYPES.includes(value)) {
+    throw validationError(`workType 只接受 ${WORK_TYPES.join("／")}。`, {
+      field: "workType",
+      value,
+    });
+  }
+  return value;
+}
+
+function normalizeMaxVerifyAttempts(value: number | null | undefined): number | null {
+  if (value === undefined || value === null) return null;
+  if (!Number.isInteger(value) || value < 1) {
+    throw validationError("maxVerifyAttempts 必須是正整數。", {
+      field: "maxVerifyAttempts",
+      value,
+    });
+  }
+  return value;
 }
 
 export function createWork(
@@ -878,6 +931,9 @@ export function createWork(
         const labels = normalizeStrings(input.labels, "labels");
         const dependsOn = normalizeStrings(input.dependsOn, "dependsOn");
         const owner = normalizeOwner(input.owner, actor);
+        const workType = normalizeWorkType(input.workType);
+        const requireRepro = input.requireRepro ?? workType === "bugfix";
+        const maxVerifyAttempts = normalizeMaxVerifyAttempts(input.maxVerifyAttempts);
 
         if (input.kind === "plan" && input.parentId !== undefined) {
           throw validationError("計畫（plan）不能有 parentId。", { field: "parentId" });
@@ -892,10 +948,12 @@ export function createWork(
           `INSERT INTO work_items (
              work_id, project_id, kind, title, status, resolution, owner, priority,
              plan_id, objective, non_goals, context_refs, scope_paths, acceptance, risk,
+             work_type, require_repro, max_verify_attempts,
              review, reviewed_version, acceptance_results, base_commit, version, created_at, updated_at,
              created_by, created_by_model, updated_by, updated_by_model
            ) VALUES (
              ?, ?, ?, ?, 'open', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+             ?, ?, ?,
              NULL, NULL, NULL, ?, 1, ?, ?,
              ?, ?, ?, ?
            )`,
@@ -913,6 +971,9 @@ export function createWork(
           JSON.stringify(scopePaths),
           JSON.stringify(acceptance),
           input.risk,
+          workType,
+          requireRepro ? 1 : 0,
+          maxVerifyAttempts,
           baseCommit,
           now,
           now,
@@ -935,7 +996,14 @@ export function createWork(
           actor,
           workId,
           summary: input.kind === "plan" ? `建立計畫：${title}` : `建立工作：${title}`,
-          details: { kind: input.kind, parentId: input.parentId ?? null, baseCommit },
+          details: {
+            kind: input.kind,
+            parentId: input.parentId ?? null,
+            baseCommit,
+            workType,
+            requireRepro,
+            maxVerifyAttempts,
+          },
           now,
         });
 
@@ -1087,6 +1155,9 @@ export interface UpdateWorkInput {
   addDependsOn?: string[];
   removeDependsOn?: string[];
   evidence?: EvidenceInput[];
+  workType?: WorkType | null;
+  requireRepro?: boolean;
+  maxVerifyAttempts?: number | null;
   /** 接手別人已認領（in_progress）的工作；不帶時只有 owner 或附 handoff 才能更新。 */
   takeover?: boolean;
   idempotencyKey?: string;
@@ -1134,6 +1205,30 @@ function gateError(current: WorkView, issues: readonly GateIssue[], primary: Gat
     currentVersion: current.version,
     blockedBy: issues.map((issue) => issue.code),
   });
+}
+
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+/** 驗收條件離開 open 後凍結；沒有 acceptance-change ruling 就拒絕變更。 */
+function acceptanceFrozen(current: WorkView, acceptance: readonly string[]): SmileworkError {
+  return new SmileworkError(
+    WORK_ERROR_CODES.acceptanceFrozen,
+    `工作已離開 open（目前是 ${current.status}），驗收條件已凍結；這次修改沒有附上 acceptance-change ruling。`,
+    `若驗收條件真的要調整，在同一次 work_update 附上 kind: ruling 證據，並在 decision 或 rationale 寫出 ${ACCEPTANCE_CHANGE_KEYWORD} 與理由；否則請維持原本的 acceptance。`,
+    {
+      workId: current.id,
+      currentVersion: current.version,
+      status: current.status,
+      acceptanceBefore: [...current.acceptance],
+      acceptanceAfter: [...acceptance],
+    },
+  );
+}
+
+function acceptanceChangeRuling(rulings: readonly WorkRulingInput[]): WorkRulingInput | null {
+  return rulings.find((ruling) => rulingMentions([ruling], ACCEPTANCE_CHANGE_KEYWORD)) ?? null;
 }
 
 /**
@@ -1337,6 +1432,24 @@ export function updateWork(
           (item) => item.kind !== "handoff" && item.kind !== "ruling",
         );
 
+        // 交接與 ruling 先解析一次，讓閘門、凍結檢查與事件寫入共用同一份內容。
+        const continuityEntries = continuityItems.map((item) =>
+          item.kind === "handoff"
+            ? {
+                kind: "handoff" as const,
+                summary: item.summary,
+                handoff: handoffFromDetails(item.details, `證據「${item.summary}」`),
+              }
+            : {
+                kind: "ruling" as const,
+                summary: item.summary,
+                ruling: rulingFromDetails(item.details, `證據「${item.summary}」`),
+              },
+        );
+        const requestRulings = continuityEntries.flatMap((entry) =>
+          entry.kind === "ruling" ? [entry.ruling] : [],
+        );
+
         const declaredActor = actor.name !== "unknown";
         if (
           current.status === "in_progress" &&
@@ -1404,6 +1517,15 @@ export function updateWork(
           input.acceptance === undefined
             ? current.acceptance
             : normalizeStrings(input.acceptance, "acceptance");
+        const acceptanceChanged =
+          input.acceptance !== undefined && !sameStringList(current.acceptance, acceptance);
+        const acceptanceRuling =
+          current.status === "open" || !acceptanceChanged
+            ? null
+            : acceptanceChangeRuling(requestRulings);
+        if (current.status !== "open" && acceptanceChanged && !acceptanceRuling) {
+          throw acceptanceFrozen(current, acceptance);
+        }
         const labels =
           input.labels === undefined ? current.labels : normalizeStrings(input.labels, "labels");
         let owner = input.owner === undefined ? current.owner : normalizeOwner(input.owner, actor);
@@ -1418,6 +1540,13 @@ export function updateWork(
         }
         const priority = input.priority ?? current.priority;
         const risk = input.risk === undefined ? current.risk : input.risk;
+        const workType =
+          input.workType === undefined ? current.workType : normalizeWorkType(input.workType);
+        const requireRepro = input.requireRepro ?? current.requireRepro;
+        const maxVerifyAttempts =
+          input.maxVerifyAttempts === undefined
+            ? current.maxVerifyAttempts
+            : normalizeMaxVerifyAttempts(input.maxVerifyAttempts);
 
         let parentId = current.parentId;
         if (input.parentId !== undefined) {
@@ -1472,18 +1601,21 @@ export function updateWork(
             prepared ?? captureWorkspaceSnapshot(project.worktreePath, current.baseCommit);
           const rulings = [
             ...loadWorkContinuity(db, project.projectId, input.id).rulings,
-            ...continuityItems
-              .filter((item) => item.kind === "ruling")
-              .map((item) => rulingFromDetails(item.details, `證據「${item.summary}」`)),
+            ...requestRulings,
           ];
+          const evidenceReferences = loadEvidenceReferences(db, project.projectId, input.id);
           const issues = [
             ...serverEvidenceIssues(
               stricterRisk(current.risk, risk),
-              loadEvidenceReferences(db, project.projectId, input.id),
+              evidenceReferences,
               workspace.git,
               { action: "送審", allowLegacyExitCode: false },
             ),
             ...diffHygieneIssues(workspace, scopePaths, rulings),
+            ...reproEvidenceIssues(requireRepro, evidenceReferences, rulings, {
+              action: "送審",
+              git: workspace.git,
+            }),
           ];
           const primary = primaryIssue(issues);
           if (primary) throw gateError(current, issues, primary);
@@ -1504,6 +1636,9 @@ export function updateWork(
         if (input.parentId !== undefined) changedFields.push("parentId");
         if (input.addDependsOn !== undefined) changedFields.push("dependsOn");
         if (input.removeDependsOn !== undefined) changedFields.push("dependsOn");
+        if (input.workType !== undefined) changedFields.push("workType");
+        if (input.requireRepro !== undefined) changedFields.push("requireRepro");
+        if (input.maxVerifyAttempts !== undefined) changedFields.push("maxVerifyAttempts");
         if (continuityItems.length > 0) changedFields.push("continuity");
 
         const now = nowIso();
@@ -1524,6 +1659,9 @@ export function updateWork(
             owner,
             priority,
             risk,
+            work_type: workType,
+            require_repro: requireRepro ? 1 : 0,
+            max_verify_attempts: maxVerifyAttempts,
             plan_id: parentId,
             updated_by: actor.name,
             updated_by_model: actor.model,
@@ -1539,29 +1677,48 @@ export function updateWork(
 
         writeLabels(db, input.id, labels, now);
 
-        for (const item of continuityItems) {
-          if (item.kind === "handoff") {
-            const handoff = handoffFromDetails(item.details, `證據「${item.summary}」`);
+        for (const entry of continuityEntries) {
+          if (entry.kind === "handoff") {
             appendEvent(db, {
               projectId: project.projectId,
               kind: "handoff",
               actor,
               workId: input.id,
-              summary: item.summary,
-              details: { ...handoff },
+              summary: entry.summary,
+              details: { ...entry.handoff },
               now,
             });
             continue;
           }
 
-          const ruling = rulingFromDetails(item.details, `證據「${item.summary}」`);
           appendEvent(db, {
             projectId: project.projectId,
             kind: "ruling",
             actor,
             workId: input.id,
-            summary: `決定：${ruling.decision}`,
-            details: { ...ruling },
+            summary: `決定：${entry.ruling.decision}`,
+            details: { ...entry.ruling },
+            now,
+          });
+        }
+
+        if (acceptanceRuling) {
+          appendEvent(db, {
+            projectId: project.projectId,
+            kind: "acceptance_changed",
+            actor,
+            workId: input.id,
+            summary: `驗收條件已變更（${current.status}）：${acceptanceRuling.decision}`,
+            details: {
+              status: current.status,
+              before: current.acceptance,
+              after: acceptance,
+              ruling: {
+                decision: acceptanceRuling.decision,
+                rationale: acceptanceRuling.rationale,
+                costIfWrong: acceptanceRuling.costIfWrong ?? null,
+              },
+            },
             now,
           });
         }

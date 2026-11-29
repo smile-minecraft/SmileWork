@@ -69,7 +69,7 @@ describe("資料庫與 migration", () => {
           .query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version")
           .all()
           .map((row) => row.version);
-        expect(migrations).toEqual([1, 2, 3]);
+        expect(migrations).toEqual([1, 2, 3, 4]);
       } finally {
         db.close();
       }
@@ -101,7 +101,7 @@ describe("資料庫與 migration", () => {
         const count = second
           .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM schema_migrations")
           .get();
-        expect(count?.count).toBe(3);
+        expect(count?.count).toBe(4);
       } finally {
         second.close();
       }
