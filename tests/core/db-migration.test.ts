@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { migrate, migrationsDirectory, openDatabase } from "../../src/db/index.ts";
 import { withTempDir, withTempHome } from "../helpers/temp.ts";
@@ -69,9 +69,63 @@ describe("資料庫與 migration", () => {
           .query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version")
           .all()
           .map((row) => row.version);
-        expect(migrations).toEqual([1, 2, 3, 4]);
+        expect(migrations).toEqual([1, 2, 3, 4, 5]);
       } finally {
         db.close();
+      }
+    });
+  });
+
+  test("0005 可套用在既有資料庫，舊工作列的新欄位為 NULL", async () => {
+    await withTempDir("migrate-worktree-binding", async (dir) => {
+      const migrations = join(dir, "migrations");
+      mkdirSync(migrations);
+      const source = migrationsDirectory({});
+      const earlier = [
+        "0001_initial.sql",
+        "0002_work_base_commit.sql",
+        "0003_knowledge_scope_paths.sql",
+        "0004_work_gates_and_loop_guard.sql",
+      ];
+      for (const name of earlier) {
+        writeFileSync(join(migrations, name), readFileSync(join(source, name), "utf8"), "utf8");
+      }
+      const dbPath = join(dir, "db.sqlite");
+      const first = new Database(dbPath);
+      migrate(first, migrations);
+      const now = new Date().toISOString();
+      first
+        .query(
+          `INSERT INTO projects (project_id, common_dir, root_path, created_at, updated_at, last_seen_at)
+           VALUES ('legacy-project', '/tmp/legacy/.git', '/tmp/legacy', ?, ?, ?)`,
+        )
+        .run(now, now, now);
+      first
+        .query(
+          `INSERT INTO work_items (
+             work_id, project_id, kind, title, status, owner, priority,
+             created_at, updated_at, created_by, updated_by
+           ) VALUES ('legacy-work', 'legacy-project', 'task', '舊工作', 'open', 'build', 'normal', ?, ?, 'build', 'build')`,
+        )
+        .run(now, now);
+      first.close();
+
+      writeFileSync(
+        join(migrations, "0005_work_worktree_binding.sql"),
+        readFileSync(join(source, "0005_work_worktree_binding.sql"), "utf8"),
+        "utf8",
+      );
+      const second = new Database(dbPath);
+      try {
+        expect(migrate(second, migrations)).toBe(1);
+        const row = second
+          .query<{ worktree_path: string | null; branch_name: string | null }, []>(
+            "SELECT worktree_path, branch_name FROM work_items WHERE work_id = 'legacy-work'",
+          )
+          .get();
+        expect(row).toEqual({ worktree_path: null, branch_name: null });
+      } finally {
+        second.close();
       }
     });
   });
@@ -101,7 +155,7 @@ describe("資料庫與 migration", () => {
         const count = second
           .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM schema_migrations")
           .get();
-        expect(count?.count).toBe(4);
+        expect(count?.count).toBe(5);
       } finally {
         second.close();
       }

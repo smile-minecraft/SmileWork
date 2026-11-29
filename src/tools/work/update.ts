@@ -39,6 +39,18 @@ const inputSchema = z.object({
     .nullable()
     .optional()
     .describe("連續驗證失敗上限；null 取消。"),
+  worktreePath: z
+    .string()
+    .max(2000)
+    .nullable()
+    .optional()
+    .describe("工作所在的 git worktree 路徑；null 清除。"),
+  branchName: z
+    .string()
+    .max(200)
+    .nullable()
+    .optional()
+    .describe("工作所在的 git 分支；null 清除。"),
   evidence: z.array(evidenceSchema).max(50).optional(),
   takeover: z.boolean().optional().describe("接手他人工作"),
   idempotencyKey: z.string().min(1).max(200).optional(),

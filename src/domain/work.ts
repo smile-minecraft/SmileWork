@@ -82,6 +82,10 @@ export interface WorkItem {
   maxVerifyAttempts: number | null;
   review: WorkReview | null;
   acceptanceResults: AcceptanceResults | null;
+  /** 工作所在的 git worktree 路徑；未綁定或由未載入欄位的舊路徑讀取時為 null。 */
+  worktreePath?: string | null;
+  /** 工作所在的 git 分支；未綁定或由未載入欄位的舊路徑讀取時為 null。 */
+  branchName?: string | null;
   version: number;
   createdAt: string;
   updatedAt: string;

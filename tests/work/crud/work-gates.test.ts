@@ -98,7 +98,7 @@ describe("工作類型與驗證設定", () => {
       // 模擬 migration 前寫入的資料列：只填舊欄位。
       const db = context.openDb();
       try {
-        expect(schemaVersion(db)).toBe(4);
+        expect(schemaVersion(db)).toBe(5);
         expect(migrate(db)).toBe(0);
 
         const now = new Date().toISOString();
@@ -118,6 +118,8 @@ describe("工作類型與驗證設定", () => {
         expect(added.get("work_type")).toMatchObject({ notnull: 0 });
         expect(added.get("require_repro")).toMatchObject({ notnull: 1, dflt_value: "0" });
         expect(added.get("max_verify_attempts")).toMatchObject({ notnull: 0 });
+        expect(added.get("worktree_path")).toMatchObject({ notnull: 0, dflt_value: null });
+        expect(added.get("branch_name")).toMatchObject({ notnull: 0, dflt_value: null });
 
         expect(() =>
           db
