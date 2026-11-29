@@ -19,6 +19,8 @@ export interface WebAppServerOptions {
   staticDir?: string;
   pollIntervalMs?: number;
   debounceMs?: number;
+  /** 目前時間（毫秒）；測試 30 分鐘視窗時可覆寫。 */
+  now?: () => number;
 }
 
 export interface RunningWebAppServer {
@@ -68,8 +70,10 @@ export function createWebAppServer(options: WebAppServerOptions = {}): RunningWe
     return database;
   };
 
+  const now = options.now ?? Date.now;
   const realtime = new RealtimeHub({
     db: getDb,
+    now,
     watchDir: smileworkHome(env),
     pollIntervalMs: options.pollIntervalMs,
     debounceMs: options.debounceMs,
@@ -94,7 +98,7 @@ export function createWebAppServer(options: WebAppServerOptions = {}): RunningWe
       }
 
       if (url.pathname.startsWith("/api/")) {
-        return handleApiRequest(req, { db: getDb, env, realtime });
+        return handleApiRequest(req, { db: getDb, env, realtime, now });
       }
 
       const assetPath = resolveStaticAsset(staticDir, url.pathname);

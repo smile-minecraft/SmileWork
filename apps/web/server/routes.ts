@@ -49,6 +49,7 @@ import { searchTranscripts } from "../../../src/transcripts/search.ts";
 import { TRANSCRIPT_SOURCES } from "../../../src/transcripts/types.ts";
 import { createWork, getWorkDetail, listWorks, updateWork } from "../../../src/work/crud.ts";
 import { completeWork, reviewWork } from "../../../src/work/lifecycle.ts";
+import { buildLiveAgents, projectDisplayName } from "./agents.ts";
 import { errorResponse, failureResponse, jsonResponse } from "./errors.ts";
 import { mapEventRow, type EventFeedItem, type RealtimeHub } from "./watcher.ts";
 
@@ -56,6 +57,7 @@ export interface ApiDependencies {
   db: () => Database;
   env: NodeJS.ProcessEnv;
   realtime: RealtimeHub;
+  now: () => number;
 }
 
 const MAX_EVIDENCE_OUTPUT_BYTES = 512 * 1024;
@@ -313,104 +315,6 @@ function readProjectEvents(
   };
 }
 
-function buildAgentPresence(db: Database, projectId: string) {
-  const workCounts = db
-    .query<
-      { owner: string; status: string; cnt: number; latest_at: string },
-      [string]
-    >(
-      `SELECT owner, status, COUNT(*) AS cnt, MAX(updated_at) AS latest_at
-       FROM work_items
-       WHERE project_id = ? AND status IN ('in_progress', 'review', 'blocked')
-       GROUP BY owner, status`,
-    )
-    .all(projectId);
-
-  const recentEvents = db
-    .query<
-      {
-        actor: string;
-        actor_model: string | null;
-        kind: string;
-        summary: string | null;
-        work_id: string | null;
-        created_at: string;
-      },
-      [string]
-    >(
-      `SELECT actor, actor_model, kind, summary, work_id, created_at
-       FROM events
-       WHERE project_id = ?
-       ORDER BY sequence DESC
-       LIMIT 120`,
-    )
-    .all(projectId);
-
-  const map = new Map<
-    string,
-    {
-      actor: string;
-      model: string | null;
-      inProgress: number;
-      review: number;
-      blocked: number;
-      lastSeenAt: string;
-      lastSummary: string | null;
-      lastWorkId: string | null;
-      lastEventKind: string | null;
-    }
-  >();
-
-  for (const row of workCounts) {
-    const existing = map.get(row.owner) ?? {
-      actor: row.owner,
-      model: null,
-      inProgress: 0,
-      review: 0,
-      blocked: 0,
-      lastSeenAt: row.latest_at,
-      lastSummary: null,
-      lastWorkId: null,
-      lastEventKind: null,
-    };
-    if (row.status === "in_progress") existing.inProgress += row.cnt;
-    if (row.status === "review") existing.review += row.cnt;
-    if (row.status === "blocked") existing.blocked += row.cnt;
-    if (row.latest_at > existing.lastSeenAt) existing.lastSeenAt = row.latest_at;
-    map.set(row.owner, existing);
-  }
-
-  for (const event of recentEvents) {
-    const existing = map.get(event.actor);
-    if (!existing) {
-      map.set(event.actor, {
-        actor: event.actor,
-        model: event.actor_model,
-        inProgress: 0,
-        review: 0,
-        blocked: 0,
-        lastSeenAt: event.created_at,
-        lastSummary: event.summary,
-        lastWorkId: event.work_id,
-        lastEventKind: event.kind,
-      });
-    } else if (!existing.lastEventKind) {
-      existing.model = existing.model ?? event.actor_model;
-      existing.lastSummary = event.summary;
-      existing.lastWorkId = event.work_id;
-      existing.lastEventKind = event.kind;
-      if (event.created_at > existing.lastSeenAt) existing.lastSeenAt = event.created_at;
-    }
-  }
-
-  return [...map.values()].sort((a, b) => {
-    const aActive = a.inProgress + a.review + a.blocked;
-    const bActive = b.inProgress + b.review + b.blocked;
-    if (aActive !== bActive) return bActive - aActive;
-    return b.lastSeenAt.localeCompare(a.lastSeenAt);
-  });
-}
-
 function listProjectsWithStats(db: Database) {
   const projects = listProjects(db);
   const countRows = db
@@ -463,7 +367,7 @@ function listProjectsWithStats(db: Database) {
       (counts.review ?? 0);
     return {
       ...project,
-      name: project.rootPath.split("/").filter(Boolean).pop() ?? project.projectId,
+      name: projectDisplayName(project.rootPath, project.projectId),
       counts,
       activeCount,
       lastEventAt: eventMeta?.lastEventAt ?? project.updatedAt,
@@ -671,6 +575,10 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
       return jsonResponse({ ok: true, data: { projects } });
     }
 
+    if (method === "GET" && pathname === "/api/agents/live") {
+      return jsonResponse({ ok: true, data: buildLiveAgents(deps.db(), deps.now()) });
+    }
+
     // /api/projects/:projectId/events
     const eventsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/events$/);
     if (eventsMatch && method === "GET") {
@@ -752,13 +660,11 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
             })
           : result.items;
 
-        const agents = buildAgentPresence(db, projectId);
         return jsonResponse({
           ok: true,
           data: {
             items,
             nextCursor: result.nextCursor,
-            agents,
           },
         });
       }

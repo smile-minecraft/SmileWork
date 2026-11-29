@@ -2,6 +2,7 @@ import { existsSync, watch, type FSWatcher } from "node:fs";
 import type { Database } from "bun:sqlite";
 import type { ServerWebSocket } from "bun";
 import { parseStoredObject } from "../../../src/shared/stored-json.ts";
+import { buildLiveAgents, nextExpiryMs, type LiveAgentsSnapshot } from "./agents.ts";
 
 export type DirtyScope = "projects" | "work" | "knowledge" | "signals";
 
@@ -30,6 +31,7 @@ interface SnapshotWatermark {
   eventsCount: number;
   eventsMaxCreatedAt: string;
   workStamp: string;
+  evidenceStamp: string;
   knowledgeStamp: string;
   signalsStamp: string;
   projectsStamp: string;
@@ -76,6 +78,7 @@ export function mapEventRow(row: EventRow): EventFeedItem {
 export interface RealtimeHubOptions {
   db: () => Database;
   watchDir: string;
+  now: () => number;
   pollIntervalMs?: number;
   debounceMs?: number;
 }
@@ -87,6 +90,7 @@ export interface RealtimeHubOptions {
 export class RealtimeHub {
   private readonly getDb: () => Database;
   private readonly watchDir: string;
+  private readonly now: () => number;
   private readonly pollIntervalMs: number;
   private readonly debounceMs: number;
   private readonly clients = new Set<ServerWebSocket<WsClientData>>();
@@ -96,10 +100,12 @@ export class RealtimeHub {
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastWatermark: SnapshotWatermark | null = null;
   private lastSequenceByProject = new Map<string, number>();
+  private liveAgents: { signature: string; expiresAt: number | null } | null = null;
 
   constructor(options: RealtimeHubOptions) {
     this.getDb = options.db;
     this.watchDir = options.watchDir;
+    this.now = options.now;
     this.pollIntervalMs = options.pollIntervalMs ?? 800;
     this.debounceMs = options.debounceMs ?? 120;
   }
@@ -123,6 +129,7 @@ export class RealtimeHub {
       timestamp: new Date().toISOString(),
       clients: this.clients.size,
     });
+    this.sendInitialAgents(ws);
   }
 
   updateClientProject(ws: ServerWebSocket<WsClientData>, projectId: string | null): void {
@@ -233,6 +240,12 @@ export class RealtimeHub {
         "SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_at, SUM(version) AS sum_ver FROM work_items",
       )
       .get();
+    // verify_run 只寫 evidence、不寫 events，必須有自己的浮水印。
+    const evidence = db
+      .query<{ cnt: number; max_at: string | null }, []>(
+        "SELECT COUNT(*) AS cnt, MAX(created_at) AS max_at FROM evidence",
+      )
+      .get();
     const knowledge = db
       .query<{ cnt: number; max_at: string | null; sum_ver: number | null }, []>(
         "SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_at, SUM(version) AS sum_ver FROM knowledge_entries",
@@ -253,6 +266,7 @@ export class RealtimeHub {
       eventsCount: events?.cnt ?? 0,
       eventsMaxCreatedAt: events?.max_at ?? "",
       workStamp: `${works?.cnt ?? 0}:${works?.sum_ver ?? 0}:${works?.max_at ?? ""}`,
+      evidenceStamp: `${evidence?.cnt ?? 0}:${evidence?.max_at ?? ""}`,
       knowledgeStamp: `${knowledge?.cnt ?? 0}:${knowledge?.sum_ver ?? 0}:${knowledge?.max_at ?? ""}`,
       signalsStamp: `${signals?.cnt ?? 0}:${signals?.max_at ?? ""}`,
       projectsStamp: `${projects?.cnt ?? 0}:${projects?.max_at ?? ""}`,
@@ -277,6 +291,7 @@ export class RealtimeHub {
     if (prev) {
       if (current.projectsStamp !== prev.projectsStamp) dirty.add("projects");
       if (current.workStamp !== prev.workStamp) dirty.add("work");
+      if (current.evidenceStamp !== prev.evidenceStamp) dirty.add("work");
       if (current.knowledgeStamp !== prev.knowledgeStamp) dirty.add("knowledge");
       if (current.signalsStamp !== prev.signalsStamp) dirty.add("signals");
     }
@@ -312,6 +327,11 @@ export class RealtimeHub {
       }
     }
 
+    const agentsMayHaveChanged = dirty.has("work") || dirty.has("projects");
+    if (agentsMayHaveChanged || this.liveAgentsStale()) {
+      this.broadcastAgents(db);
+    }
+
     if (dirty.size === 0 && newEventsByProject.size === 0) return;
 
     const now = new Date().toISOString();
@@ -344,6 +364,46 @@ export class RealtimeHub {
       for (const ws of this.clients) {
         this.safeSend(ws, payload);
       }
+    }
+  }
+
+  private liveAgentsStale(): boolean {
+    if (this.liveAgents === null) return true;
+    const { expiresAt } = this.liveAgents;
+    // 剛好滿 30 分鐘仍算活躍，超過才離開視窗。
+    return expiresAt !== null && this.now() > expiresAt;
+  }
+
+  /** 重建快照並記下簽章，回傳內容是否和上次推播的不同。 */
+  private refreshAgents(db: Database): { snapshot: LiveAgentsSnapshot; changed: boolean } {
+    const snapshot = buildLiveAgents(db, this.now());
+    const signature = JSON.stringify(snapshot.agents);
+    const changed = this.liveAgents?.signature !== signature;
+    this.liveAgents = { signature, expiresAt: nextExpiryMs(snapshot) };
+    return { snapshot, changed };
+  }
+
+  private sendInitialAgents(ws: ServerWebSocket<WsClientData>): void {
+    try {
+      const { snapshot, changed } = this.refreshAgents(this.getDb());
+      const payload = { type: "agents" as const, snapshot };
+      if (changed) {
+        for (const client of this.clients) this.safeSend(client, payload);
+      } else {
+        this.safeSend(ws, payload);
+      }
+    } catch {
+      // 資料庫暫時無法讀取時，由後續輪詢補送快照
+      this.liveAgents = null;
+    }
+  }
+
+  /** 代理快照跨專案，不受客戶端目前訂閱的專案限制。 */
+  private broadcastAgents(db: Database): void {
+    const { snapshot, changed } = this.refreshAgents(db);
+    if (!changed) return;
+    for (const ws of this.clients) {
+      this.safeSend(ws, { type: "agents" as const, snapshot });
     }
   }
 
