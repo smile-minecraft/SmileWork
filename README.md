@@ -1,42 +1,44 @@
 # SmileWork
 
-SmileWork 是跨代理共用的本機 MCP 伺服器。它透過 stdio 連上 Claude Code、OpenCode、Codex、Pi 等宿主，讓同一個專案的工作、證據、知識與對話索引由同一份資料庫管理。資料保存在 `~/.smilework/`，伺服器本身不呼叫 LLM，也不連網。
+English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md)
 
-目前版本是 0.4.0。用 `bun add -g smilework` 安裝後執行 `smilework`，也可以從原始碼執行。
+SmileWork is a local MCP server shared across agents. It connects over stdio to hosts such as Claude Code, OpenCode, Codex, and Pi so that work items, evidence, knowledge, and transcript indexes for the same project are managed in a single database. Data is stored in `~/.smilework/`. The server does not call LLMs and does not make network requests.
 
-## 提供什麼
+The current version is 0.4.1. Install it globally with `bun add -g smilework` and run `smilework`, or run it directly from source.
 
-- 21 個 MCP 工具，分成工作、驗證、狀態、訊號、知識與對話六個領域。
-- 三種工具 profile：`worker` 12 個、`curator` 15 個、`full` 21 個。
-- 工作流程：建立、認領、送審、結案。`in_progress → review` 是中高風險工作的送審步驟，要有目前工作區上成功的 `verify_run` 證據，並通過 diff 衛生與 `scopePaths` 檢查；`work_complete` 對中高風險工作套用相同的新鮮證據與 diff 檢查，低風險維持輕量。高風險仍要有非 owner 的 `approve`。認領後其他代理需 `takeover` 或 `handoff` 才能改寫進行中的工作。工作可以記錄 `worktreePath` 與 `branchName`；離開 `open` 後驗收條件凍結，變更要用 `acceptance-change` ruling。
-- 重現鏈與熔斷：`workType: "bugfix"` 建立時預設開啟 `requireRepro`，送審與結案要有同一條指令先失敗、改過程式碼後再通過的伺服器證據；`repro-override` ruling 可豁免。`verify_run` 連續 3 次相同錯誤且期間改過檔案，或達到 `maxVerifyAttempts` 時，會把工作轉成 `blocked`。
-- 並行派遣：`work_ready` 會標出每個可開始工作與同專案進行中工作 `scopePaths` 的交集（`scopeConflicts`），`excludeConflicting` 可直接濾掉衝突候選。
-- 跨代理接續：建立工作時記下 git HEAD，brief 直接列出 `git diff <baseCommit>`；`work_update` 用 `evidence.kind=handoff` 留交接、`kind=ruling` 留決定，換代理接手時看得到。
-- 非 git 專案：以正規化絕對路徑建立專案身分；有舊 `.ultrawork/tasks.json` 時接回原本的 projectId。先在 `X` 建工作後，從 `X/plugins` 開啟會接回同一個專案；`/` 與系統暫存根目錄不會建立路徑專案。`Test-Server-Folia` 這類資料夾不需要額外設定。
-- 伺服器驗證：`verify_run` 只能執行白名單 runner（`bun`、`npm`、`pytest`、`cargo`、`gradle`、`swift`）或專案 `script` runner（`scripts/{verify,check,test}.sh`，不接受 args、不經過 shell）。完整輸出寫到 `outputPath`，回應只帶精簡尾端與錯誤重點；證據附上 git 工作區指紋，用來判斷驗證後是否又改了檔案。
-- 驗證合約：專案可在 `.smilework/verify-contracts.json`（version 1）宣告路徑連動驗證。改動檔案或 `scopePaths` 命中時，送審與結案要有對應的伺服器通過證據；合約只能使用白名單 runner、script 與 args，設定檔壞掉時 fail closed，`contract-override` ruling 可豁免。格式見[驗證合約](docs/verify-contracts.md)。
-- 知識：寫入前檢查、版本、歷史、還原、退役與升級。知識可以標註 `scopePaths`，`work_get` 產生 brief 時自動帶入相關的 decision／pitfall，並記錄 `brief_hit`。`status` 與整理提示會列出過時知識與低效規則候選，只供整理代理決定，不會自動退役。
-- 訊號：記錄糾正、失敗、修好、審查退回與教訓。
-- 對話：索引 Claude Code、Codex、OpenCode 與 Pi 的對話紀錄，支援搜尋與讀取。
-- SmileWork Studio：從原始碼執行 `bun run ui` 啟動只綁定 `127.0.0.1` 的本機看板，以 WebSocket 即時更新工作、知識、訊號與對話索引。跨專案顯示 30 分鐘內有異動的代理與工作，知識可直接以 Markdown 編輯與預覽，手機與平板有對應版面。
-- 匯出與匯入：舊版 `.ultrawork/` 匯出成 `smilework-export` v1，再匯入本機資料庫。
-- MCP resources 與 prompts：工作看板、單一工作、知識索引，以及派工、審查、整理三個提示。
+## What it provides
 
-## 需求
+- 21 MCP tools across six domains: work, verification, status, signals, knowledge, and transcripts.
+- Three tool profiles: `worker` (12), `curator` (15), and `full` (21).
+- Work lifecycle: create, claim, submit for review, and complete. `in_progress -> review` is the review submission step for medium- and high-risk work, requiring passing `verify_run` evidence on the current workspace and passing diff hygiene and `scopePaths` checks. `work_complete` applies the same fresh-evidence and diff checks to medium- and high-risk work while keeping low-risk work lightweight. High-risk work also requires a non-owner `approve`. Once claimed, other agents must use `takeover` or `handoff` to modify an `in_progress` item. Work items can record `worktreePath` and `branchName`; after leaving `open`, `acceptance` criteria are frozen and changes require an `acceptance-change` ruling.
+- Repro chain and loop breaker: `workType: "bugfix"` enables `requireRepro` by default on creation; review submission and completion require server-issued evidence showing the same command first failed and then passed after code edits, unless exempted with a `repro-override` ruling. `verify_run` transitions an item to `blocked` after 3 consecutive failures with the same error signature across file edits, or when `maxVerifyAttempts` is reached.
+- Parallel dispatch: `work_ready` annotates each ready item with `scopeConflicts` showing `scopePaths` intersections against `in_progress` items in the same project, and `excludeConflicting` filters out conflicting candidates.
+- Cross-agent continuity: `work_create` records the git `HEAD` as `baseCommit`, and the brief includes `git diff <baseCommit>`. `work_update` records handoffs via `evidence.kind=handoff` and decisions via `kind=ruling`, both visible to the next agent taking over.
+- Non-git projects: project identity is derived from the canonicalized absolute path, reusing the original `projectId` if legacy `.ultrawork/tasks.json` exists. After creating work in `X`, opening from `X/plugins` resolves back to the same project; `/` and system temp roots do not create path-based projects. Directories such as `Test-Server-Folia` work without extra setup.
+- Server-side verification: `verify_run` only runs allowlisted runners (`bun`, `npm`, `pytest`, `cargo`, `gradle`, `swift`) or the project `script` runner (`scripts/{verify,check,test}.sh`, no args, no shell). Full output is written to `outputPath`, while the response returns a compact tail and error highlights. Evidence attaches a git workspace `treeFingerprint` to detect file edits after verification.
+- Verification contracts: projects can declare path-linked verification in `.smilework/verify-contracts.json` (version 1). When modified files or `scopePaths` match, review submission and completion require matching passing server-issued evidence. Contracts may only use allowlisted runners, scripts, and args, fail closed on invalid configs, and can be exempted with a `contract-override` ruling. See [Verification contracts](docs/verify-contracts.md) for the format.
+- Knowledge: pre-write checks, versioning, history, revert, retire, and promote. Knowledge items can declare `scopePaths`; `work_get` automatically includes matching `decision` / `pitfall` entries in the brief and records a `brief_hit` event. `status` and the consolidation prompt surface aging knowledge and low-effectiveness rule candidates for the curator to decide without auto-retiring anything.
+- Signals: record corrections, failures, fixes, review rejections, and lessons.
+- Transcripts: index conversation logs from Claude Code, Codex, OpenCode, and Pi for search and reading.
+- SmileWork Studio: run `bun run ui` from source to start a local board bound to `127.0.0.1` with WebSocket live updates for work, knowledge, signals, and the transcript index. Displays agents and work items active within the last 30 minutes across projects, supports Markdown editing and preview for knowledge, and adapts to mobile and tablet layouts.
+- Export and import: export legacy `.ultrawork/` data to `smilework-export` v1 and import it into the local database.
+- MCP resources and prompts: work board, single work item, knowledge index, plus `brief`, `review`, and `consolidate` prompts.
 
-- Bun 1.3 以上
-- 一個專案資料夾（git repo 或一般資料夾都可以；工作會綁定專案根目錄）
+## Requirements
 
-## 安裝與檢查
+- Bun 1.3 or later
+- A project directory (either a git repository or a plain directory; work items bind to the project root)
 
-從 npm 全域安裝：
+## Install
+
+Install globally from npm:
 
 ```sh
 bun add -g smilework
 smilework --help
 ```
 
-從原始碼開發時：
+When developing from source:
 
 ```sh
 bun install
@@ -45,23 +47,23 @@ bun test
 bun run build
 ```
 
-查看 CLI 說明：
+View CLI help:
 
 ```sh
 bun run src/cli/index.ts --help
 ```
 
-檢查環境：
+Check the environment:
 
 ```sh
 bun run src/cli/index.ts doctor --json
 ```
 
-`doctor` 只讀取現有狀態。資料庫或對話索引尚未建立時，它會回報警告與下一步，不會自動寫入資料。
+`doctor` only reads existing state. When the database or transcript index does not exist yet, it reports warnings and next steps without writing any data.
 
-## 連上宿主
+## Connect a host
 
-先設定共用環境變數：
+Set the shared environment variables first:
 
 ```sh
 export SMILEWORK_ACTOR=my-agent
@@ -69,11 +71,11 @@ export SMILEWORK_MODEL=my-model
 export SMILEWORK_PROFILE=worker
 ```
 
-`SMILEWORK_ACTOR` 與 `SMILEWORK_MODEL` 會寫進工作、證據與事件紀錄。`SMILEWORK_PROFILE` 選擇工具清單；未設定時預設 `worker`。`SMILEWORK_PROJECT` 可以指定專案根目錄；省略時從程序的工作目錄往上找 git 根目錄，不是 git repo 時則找 `.ultrawork/tasks.json`，都沒有就用目前資料夾的路徑。
+`SMILEWORK_ACTOR` and `SMILEWORK_MODEL` are recorded on work items, evidence, and event logs. `SMILEWORK_PROFILE` selects the tool list and defaults to `worker` when unset. `SMILEWORK_PROJECT` can specify the project root; when omitted, SmileWork walks up from the process working directory to find a git root, or `.ultrawork/tasks.json` for non-git directories, falling back to the current directory path.
 
-### 設定範例
+### Configuration examples
 
-Claude Code 的專案 `.mcp.json`：
+Claude Code project `.mcp.json`:
 
 ```json
 {
@@ -92,7 +94,7 @@ Claude Code 的專案 `.mcp.json`：
 }
 ```
 
-OpenCode 的 `opencode.json`：
+OpenCode `opencode.json`:
 
 ```json
 {
@@ -113,7 +115,7 @@ OpenCode 的 `opencode.json`：
 }
 ```
 
-Codex 的 `~/.codex/config.toml`：
+Codex `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.smilework]
@@ -123,7 +125,7 @@ cwd = "/Users/you/src/your-project"
 env = { SMILEWORK_PROFILE = "worker", SMILEWORK_ACTOR = "codex", SMILEWORK_MODEL = "your-model", SMILEWORK_PROJECT = "/Users/you/src/your-project" }
 ```
 
-Pi 的 `~/.pi/agent/mcp.json`（專案層是 `.pi/mcp.json`）：
+Pi `~/.pi/agent/mcp.json` (or `.pi/mcp.json` at the project level):
 
 ```json
 {
@@ -142,83 +144,83 @@ Pi 的 `~/.pi/agent/mcp.json`（專案層是 `.pi/mcp.json`）：
 }
 ```
 
-整理代理用同一個指令，把 `SMILEWORK_PROFILE` 改成 `curator`，並換一個伺服器名稱（例如 `smilework-curator`），避免和執行代理混在一起。四個宿主的完整範例：
+For a curator agent, use the same command with `SMILEWORK_PROFILE` set to `curator` and a separate server name (such as `smilework-curator`) so it does not collide with worker agents. Full setup guides for all four hosts:
 
 - [Claude Code](docs/hosts/claude-code.md)
 - [OpenCode](docs/hosts/opencode.md)
 - [Codex](docs/hosts/codex.md)
 - [Pi](docs/hosts/pi.md)
-- [整理代理](docs/hosts/curator.md)
-- [共同設定與 profile 說明](docs/hosts/README.md)
+- [Curator](docs/hosts/curator.md)
+- [Shared configuration and profiles](docs/hosts/README.md)
 
-## 跑完一輪工作
+## Workflow
 
-連線成功後，請代理依序呼叫：
+Once connected, have the agent call the tools in order:
 
-1. `work_create`：建立工作，填 `title`、`objective`、`acceptance` 與 `risk`。高風險工作要設 `risk: "high"`。`workType: "bugfix"` 建立時會預設開啟 `requireRepro`；也可以明確設定 `requireRepro` 與 `maxVerifyAttempts`。建立時會記下當時的 git HEAD；之後看 brief 就能用 `git diff <baseCommit>` 審查這次修改。分支前進到新上游後，用 `work_update` 的 `refreshBaseCommit: true` 由伺服器把基準前進到受信任上游的 merge-base，不接受任意 commit。
-2. `work_update`：把 `status` 改成 `in_progress`，這一步會把 `owner` 設為呼叫者。人工證據可以在這裡用 `evidence` 一起寫入；`evidence.kind=handoff` 留交接（`details` 放 `currentState`、`decisions`、`nextSteps`、`unverified`），`kind=ruling` 留決定（`decision`、`rationale`、`costIfWrong`）。有專屬 worktree 時可填 `worktreePath` 與 `branchName`。離開 `open` 後驗收條件凍結，要調整需附含 `acceptance-change` 的 ruling。中高風險工作修改完成後，用 `work_update` 把 `status` 改成 `review` 送審，需有目前工作區上成功的伺服器證據，且通過 diff 衛生與 `scopePaths` 檢查。
-3. `verify_run`：指定 `workId`、`runner` 與 `script`，由伺服器執行驗證並建立伺服器證據。例如 `runner: "bun"`、`script: "test"`；或用 `runner: "script"`、`script: "verify"` 執行專案的 `scripts/verify.sh`。完整輸出在 `outputPath`，回應只帶尾端與錯誤重點。專案宣告驗證合約時，命中合約的改動要先補跑缺少的驗證；需要先失敗後通過的工作，先留下失敗證據再修程式。
-4. `work_review`：高風險工作或需要獨立審查時使用；由非 owner 的審查者記錄 `approve`、`concerns` 或 `reject`。高風險工作一定要有非 owner 的 `approve`，呼叫方是 owner 時無法以 `reviewer` 參數冒名。
-5. `work_complete`：逐項回報驗收結果，`met: true` 的項目要附 `evidenceIds`。中高風險工作會再次檢查新鮮的伺服器證據與 diff 衛生；有驗證合約時也套用合約檢查。高風險要在 `review` 狀態、有非 owner 的 `approve`。低風險維持輕量，可以從 `in_progress` 直接結案。缺少驗收、證據或依賴時，結案會失敗並回報原因。
+1. `work_create`: create a work item with `title`, `objective`, `acceptance`, and `risk`. Set `risk: "high"` for high-risk work. `workType: "bugfix"` enables `requireRepro` by default on creation; you can also set `requireRepro` and `maxVerifyAttempts` explicitly. Creation records the current git `HEAD` so briefs can use `git diff <baseCommit>` to inspect the change. After the branch advances onto a new upstream, call `work_update` with `refreshBaseCommit: true` so the server advances the baseline to the merge-base with the trusted upstream; arbitrary commits are not accepted.
+2. `work_update`: set `status` to `in_progress`, which assigns `owner` to the caller. Human-provided evidence can be attached here via `evidence`: `evidence.kind=handoff` records a handoff (`details` holds `currentState`, `decisions`, `nextSteps`, `unverified`), and `kind=ruling` records a decision (`decision`, `rationale`, `costIfWrong`). If working in a dedicated worktree, set `worktreePath` and `branchName`. After leaving `open`, `acceptance` criteria are frozen and changes require a ruling containing `acceptance-change`. For medium- and high-risk work, once edits are done, call `work_update` to set `status` to `review`, which requires passing server-issued evidence on the current workspace as well as passing diff hygiene and `scopePaths` checks.
+3. `verify_run`: specify `workId`, `runner`, and `script` so the server runs verification and creates server-issued evidence. For example, `runner: "bun"` with `script: "test"`, or `runner: "script"` with `script: "verify"` to run the project's `scripts/verify.sh`. Full output is saved at `outputPath`, and the response returns the tail and error highlights. When the project declares verification contracts, any matching changes must have the required checks run first. For items requiring a repro chain, record a failing run before fixing the code.
+4. `work_review`: used for high-risk work or when independent review is needed. A non-owner reviewer records `approve`, `concerns`, or `reject`. High-risk work requires a non-owner `approve`; when the caller is the owner, passing the `reviewer` parameter cannot impersonate another reviewer.
+5. `work_complete`: report each acceptance criterion, attaching `evidenceIds` for items with `met: true`. Medium- and high-risk work re-checks fresh server-issued evidence and diff hygiene; verification contracts are also enforced if declared. High-risk work must be in `review` status with a non-owner `approve`. Low-risk work stays lightweight and can complete directly from `in_progress`. Missing acceptance results, evidence, or unfinished dependencies cause completion to fail with the reason.
 
-多個寫入型代理請各自使用獨立 worktree，並在該 worktree 完成驗證、送審與結案；共用 worktree 時不要把子工作分別送審。長時間驗證與 worktree 的完整規則見[宿主文件](docs/hosts/README.md#平行代理與-worktree)。
+When running multiple write-capable agents, give each agent its own dedicated worktree and run verification, review submission, and completion inside that worktree; do not submit separate child items for review when sharing a worktree. See [the host guide](docs/hosts/README.md#平行代理與-worktree) for full rules on parallel agents, worktrees, and long-running verifications.
 
-完成後用 `work_get` 讀回工作，確認狀態是 `done`、`resolution` 是 `completed`，而且證據都留下紀錄。
+After completion, read the item back with `work_get` to confirm `status` is `done`, `resolution` is `completed`, and all evidence is recorded.
 
 ## CLI
 
-下表用安裝後的 `smilework`。從原始碼執行時，把 `smilework` 換成 `bun run src/cli/index.ts`。
+The table below uses the installed `smilework` binary. When running from source, replace `smilework` with `bun run src/cli/index.ts`.
 
-| 指令 | 用途 |
+| Command | Purpose |
 | --- | --- |
-| `smilework mcp` | 啟動 MCP stdio 伺服器。 |
-| `smilework doctor [--json]` | 檢查設定、資料庫、專案、actor、技能連結與對話索引。 |
-| `smilework project list` | 列出已登記的專案；`--project` 可先登記指定路徑。 |
-| `smilework project relink` | 專案搬移後，用 `--id` 或 `--from` 重新對應。 |
-| `smilework hooks install` | 安裝選配的 git pre-commit 檢查，擋下含已登記工作或計畫 ID 的提交。 |
-| `smilework hooks uninstall` | 移除本工具建立的 pre-commit，不動別人的 hook。 |
-| `smilework hooks status` | 顯示 pre-commit 狀態。 |
-| `smilework hooks check` | 檢查暫存變更是否含已登記 ID。 |
-| `smilework transcripts status` | 顯示對話索引狀態。 |
-| `smilework transcripts index` | 建立或增量更新索引；`--rebuild` 先清空再重建。 |
-| `smilework link` | 把使用者層或專案層技能連到宿主技能資料夾；`--host all\|claude\|pi` 指定宿主。 |
-| `smilework export` | 從本機資料庫輸出 `smilework-export` v1。 |
-| `smilework export-v3` | 把舊版 `.ultrawork/` 資料輸出成 `smilework-export` v1。 |
-| `smilework import` | 把 `smilework-export` v1 匯入本機資料庫；`--dry-run` 只檢查不寫入。 |
-| `smilework usage record` | 記錄一次工具或知識使用事件。 |
+| `smilework mcp` | Start the MCP stdio server. |
+| `smilework doctor [--json]` | Check configuration, database, project resolution, actor, skill links, and transcript index. |
+| `smilework project list` | List registered projects; pass `--project` to register a path first. |
+| `smilework project relink` | Relink a moved project using `--id` or `--from`. |
+| `smilework hooks install` | Install the optional git pre-commit check that blocks commits containing registered work or plan IDs. |
+| `smilework hooks uninstall` | Remove the pre-commit hook installed by SmileWork without touching other hooks. |
+| `smilework hooks status` | Show pre-commit hook status. |
+| `smilework hooks check` | Check staged changes for registered IDs. |
+| `smilework transcripts status` | Show transcript index status. |
+| `smilework transcripts index` | Build or incrementally update the index; pass `--rebuild` to clear and rebuild. |
+| `smilework link` | Link user-level or project-level skills into host skill directories; use `--host all\|claude\|pi` to select hosts. |
+| `smilework export` | Export `smilework-export` v1 from the local database. |
+| `smilework export-v3` | Export legacy `.ultrawork/` data to `smilework-export` v1. |
+| `smilework import` | Import `smilework-export` v1 into the local database; pass `--dry-run` to validate without writing. |
+| `smilework usage record` | Record a tool or knowledge usage event. |
 
-每個子命令都支援 `--help`。
+Every subcommand supports `--help`.
 
-## 本機看板
+## Studio
 
-SmileWork Studio 目前從原始碼啟動：
+SmileWork Studio currently starts from source:
 
 ```sh
 bun run ui
 ```
 
-預設在 `http://127.0.0.1:4173`，資料來自同一個 `~/.smilework/` 資料庫，`SMILEWORK_UI_PORT` 可以改埠號。`bun run ui:dev` 以 Vite 開發模式啟動（含 API 與 WebSocket 後端），`bun run ui:build` 只建置前端。伺服器只綁定 loopback，不會對外開放；npm 套件不含 `apps/web`。
+It listens on `http://127.0.0.1:4173` by default, reading from the same `~/.smilework/` database. Set `SMILEWORK_UI_PORT` to change the port. `bun run ui:dev` starts Vite in development mode (with API and WebSocket backend), and `bun run ui:build` builds only the frontend. The server binds only to loopback and is not exposed externally; the npm package does not include `apps/web`.
 
-## 資料位置
+## Data location
 
-| 路徑 | 內容 |
+| Path | Contents |
 | --- | --- |
-| `~/.smilework/smilework.db` | 專案、工作、事件、證據、訊號、知識與使用量。 |
-| `~/.smilework/knowledge-store/` | 知識與技能的檔案快照。 |
-| `~/.smilework/evidence/` | `verify_run` 的完整輸出。 |
-| `~/.smilework/transcripts.db` | 對話索引。 |
-| `~/.smilework/config.jsonc` | 使用者層 profile 與停用工具設定。 |
+| `~/.smilework/smilework.db` | Projects, work items, events, evidence, signals, knowledge, and usage. |
+| `~/.smilework/knowledge-store/` | File snapshots of knowledge items and skills. |
+| `~/.smilework/evidence/` | Full output files from `verify_run`. |
+| `~/.smilework/transcripts.db` | Transcript index. |
+| `~/.smilework/config.jsonc` | User-level profile and disabled tools configuration. |
 
-`SMILEWORK_HOME` 可以改掉整個資料目錄。多個宿主共用同一個資料庫時，SQLite 以 WAL 模式開啟，並設定 `busy_timeout`；同時大量寫入仍可能遇到忙碌，重試即可。
+`SMILEWORK_HOME` overrides the entire data directory. When multiple hosts share the same database, SQLite opens in WAL mode with `busy_timeout` configured; heavy concurrent writes may still encounter contention and can simply be retried.
 
-## 文件
+## Docs
 
-- [文件索引](docs/README.md)
-- [宿主設定](docs/hosts/README.md)
-- [驗證合約](docs/verify-contracts.md)
-- [匯出格式 v1](docs/export-format-v1.md)
+- [Documentation index](docs/README.md)
+- [Host configuration](docs/hosts/README.md)
+- [Verification contracts](docs/verify-contracts.md)
+- [Export format v1](docs/export-format-v1.md)
 
-## 開發
+## Development
 
 ```sh
 bun install
@@ -227,17 +229,17 @@ bun run typecheck
 bun run build
 ```
 
-- 測試使用 `bun test`，型別檢查使用 `tsc --noEmit`。
-- `bun.lock` 要進版控，不要手動編輯。
-- 研究筆記與 spike 放在 `.ultrawork/research/`，不進版控。
+- Tests run with `bun test`; type checking runs with `tsc --noEmit`.
+- `bun.lock` is tracked in git; do not edit it by hand.
+- Research notes and spikes belong in `.ultrawork/research/` and are not tracked in git.
 
-## 目前限制
+## Current limitations
 
-- MCP 本身只提供 stdio 傳輸；SmileWork Studio 是本機 HTTP／WebSocket 看板，不作為 MCP transport。
-- 三個 profile 的工具數量固定為 12、15、21；專案層設定只能停用工具，不能改 profile。`worker` 的 `tools/list` 維持在 3000 token 以內。
-- 不做雲端同步，也不在伺服器內呼叫 LLM。
-- `smilework-export` v1 尚未包含知識的 `scopePaths`；匯出再匯入後會是空陣列。
-- `baseCommit` 存在資料庫與建立事件中，但匯出格式的 work 記錄沒有獨立欄位。
-- Pi 的 session slug 在路徑含連字號時無法無損還原；索引優先使用 session 紀錄裡的 `cwd`。
-- `script` runner 只執行固定的 `scripts/{verify,check,test}.sh`，不會阻止代理修改腳本本身；改動會進入 diff 與 scope 檢查。
-- 測試留下的 untracked 檔案會影響 `treeFingerprint`，清理後重跑驗證才能讓證據對應目前工作區。
+- MCP itself only provides stdio transport; SmileWork Studio is a local HTTP/WebSocket board, not an MCP transport.
+- Tool counts for the three profiles are fixed at 12, 15, and 21; project-level config can only disable tools and cannot change the profile. The `worker` `tools/list` payload stays within 3,000 tokens.
+- No cloud sync and no LLM calls inside the server.
+- `smilework-export` v1 does not include knowledge `scopePaths` yet; after export and import, it becomes an empty array.
+- `baseCommit` is stored in the database and creation events, but the export format's work record does not have a dedicated field for it.
+- Pi session slugs cannot be losslessly reconstructed when paths contain hyphens; the indexer prefers `cwd` stored inside the session log.
+- The `script` runner only executes the fixed `scripts/{verify,check,test}.sh` paths, without preventing agents from editing the script itself; any edits appear in diff and scope checks.
+- Untracked files left behind by tests affect `treeFingerprint`; clean them up and re-run verification so evidence matches the current workspace.
