@@ -38,7 +38,11 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "build": "bun build src/cli/index.ts --target=bun --outdir=dist",
-    "verify": "./scripts/verify.sh"
+    "verify": "./scripts/verify.sh",
+    "ui": "bun run --cwd apps/web start",
+    "ui:dev": "bun run --cwd apps/web dev",
+    "ui:build": "bun run --cwd apps/web build",
+    "ui:test": "bun run --cwd apps/web test"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
