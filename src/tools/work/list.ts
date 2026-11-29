@@ -18,7 +18,7 @@ export const tool = defineTool({
   name: "work_list",
   title: "列出工作",
   description:
-    "依狀態、負責人、上層工作、標籤與類型篩選工作，支援游標分頁。預設只回未結案項目。",
+    "篩選工作並游標分頁；預設只回未結案。",
   domain: "work",
   inputSchema,
   handler: (input, context) => {

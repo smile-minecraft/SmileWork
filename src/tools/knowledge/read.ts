@@ -163,7 +163,7 @@ export const tool = defineTool({
   name: "knowledge_read",
   title: "讀取知識",
   description:
-    "讀取知識全文與指定版本（預設目前版本），並記錄一筆使用事件。全文超過 maxChars（預設 100000，上限 1000000 字元）時拒絕，請改用 knowledge_search 取得片段。",
+    "讀取知識全文或指定版本並記錄使用；超過 maxChars 拒絕。",
   domain: "knowledge",
   inputSchema,
   handler(input, context) {

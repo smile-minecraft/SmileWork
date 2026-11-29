@@ -20,7 +20,7 @@ export const tool = defineTool({
   name: "signal_note",
   title: "記錄訊號",
   description:
-    "記下被糾正、失敗、修好、審查退回、教訓或其他訊號。content 最多 1000 字元；可用 workItemId 與 refs 連結來源，並以 idempotencyKey 安全重送。",
+    "記錄糾正、失敗、修好等訊號；可連結工作與 refs，idempotencyKey 重送。",
   domain: "signal",
   validation: "handler",
   inputSchema,

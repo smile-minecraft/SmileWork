@@ -17,7 +17,7 @@ export const tool = defineTool({
   name: "work_get",
   title: "讀取工作",
   description:
-    "讀取單一工作的欄位、驗收條件、依賴與證據。format=brief 時回傳由欄位產生的派工說明。",
+    "讀取工作欄位、驗收、依賴與證據；brief 給派工說明。",
   domain: "work",
   inputSchema,
   handler: (input, context) => {

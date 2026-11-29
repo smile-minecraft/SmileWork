@@ -10,14 +10,14 @@ const inputSchema = z.object({
   excludeConflicting: z
     .boolean()
     .default(false)
-    .describe("true 時排除與進行中工作範圍衝突的項目。"),
+    .describe("排除衝突。"),
 });
 
 export const tool = defineTool({
   name: "work_ready",
   title: "列出可開始的工作",
   description:
-    "列出狀態 open 且依賴都已完成的工作；依賴完成後會立刻出現在結果中。每筆附上與同專案進行中工作 scopePaths 的交集（scopeConflicts），excludeConflicting 可過濾掉衝突項目。",
+    "列出依賴完成的 open 工作；excludeConflicting 排除衝突。",
   domain: "work",
   inputSchema,
   handler: (input, context) => {
