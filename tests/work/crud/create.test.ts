@@ -51,6 +51,7 @@ describe("work_create 與 work_get", () => {
           "acceptance",
           "acceptanceResults",
           "baseCommit",
+          "branchName",
           "contextRefs",
           "createdAt",
           "dependsOn",
@@ -73,6 +74,7 @@ describe("work_create 與 work_get", () => {
           "title",
           "updatedAt",
           "version",
+          "worktreePath",
           "workType",
         ].sort(),
       );

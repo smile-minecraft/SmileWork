@@ -97,6 +97,10 @@ export interface WorkView {
   acceptanceResults: AcceptanceResults | null;
   /** 建立工作時的 git HEAD；非 git 專案或舊資料為 null。 */
   baseCommit: string | null;
+  /** 工作所在的 git worktree 路徑；未綁定為 null。 */
+  worktreePath: string | null;
+  /** 工作所在的 git 分支；未綁定為 null。 */
+  branchName: string | null;
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -150,6 +154,8 @@ interface WorkRow {
   reviewed_version: number | null;
   acceptance_results: string | null;
   base_commit: string | null;
+  worktree_path: string | null;
+  branch_name: string | null;
   version: number;
   created_at: string;
   updated_at: string;
@@ -255,6 +261,8 @@ function toWorkView(row: WorkRow, dependsOn: string[], labels: string[]): WorkVi
       ref("acceptance_results"),
     ),
     baseCommit: row.base_commit,
+    worktreePath: row.worktree_path,
+    branchName: row.branch_name,
     version: row.version,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -427,6 +435,8 @@ export function renderWorkBrief(
       `- 審查範圍：\`git diff ${work.baseCommit}\`（工作建立時的 HEAD ${work.baseCommit.slice(0, 12)}）`,
     );
   }
+  if (work.worktreePath !== null) lines.push(`- Worktree：\`${work.worktreePath}\``);
+  if (work.branchName !== null) lines.push(`- 分支：\`${work.branchName}\``);
 
   lines.push("", "## 目標", "", work.objective ?? "（未填寫）");
 
@@ -644,6 +654,13 @@ function normalizeObjective(value: string | null | undefined): string | null {
   if (value === undefined || value === null) return null;
   const objective = value.trim();
   return objective.length === 0 ? null : objective;
+}
+
+/** worktree 路徑與分支名稱都是可選文字；null 或空白代表清除綁定。 */
+function normalizeOptionalText(value: string | null | undefined): string | null {
+  if (value === undefined || value === null) return null;
+  const text = value.trim();
+  return text.length === 0 ? null : text;
 }
 
 function normalizeOwner(value: string | undefined, actor: Actor): string {
@@ -1158,6 +1175,10 @@ export interface UpdateWorkInput {
   workType?: WorkType | null;
   requireRepro?: boolean;
   maxVerifyAttempts?: number | null;
+  /** 工作所在的 git worktree 路徑；null 清除綁定。 */
+  worktreePath?: string | null;
+  /** 工作所在的 git 分支名稱；null 清除綁定。 */
+  branchName?: string | null;
   /** 接手別人已認領（in_progress）的工作；不帶時只有 owner 或附 handoff 才能更新。 */
   takeover?: boolean;
   idempotencyKey?: string;
@@ -1547,6 +1568,14 @@ export function updateWork(
           input.maxVerifyAttempts === undefined
             ? current.maxVerifyAttempts
             : normalizeMaxVerifyAttempts(input.maxVerifyAttempts);
+        const worktreePath =
+          input.worktreePath === undefined
+            ? current.worktreePath
+            : normalizeOptionalText(input.worktreePath);
+        const branchName =
+          input.branchName === undefined
+            ? current.branchName
+            : normalizeOptionalText(input.branchName);
 
         let parentId = current.parentId;
         if (input.parentId !== undefined) {
@@ -1639,6 +1668,8 @@ export function updateWork(
         if (input.workType !== undefined) changedFields.push("workType");
         if (input.requireRepro !== undefined) changedFields.push("requireRepro");
         if (input.maxVerifyAttempts !== undefined) changedFields.push("maxVerifyAttempts");
+        if (input.worktreePath !== undefined) changedFields.push("worktreePath");
+        if (input.branchName !== undefined) changedFields.push("branchName");
         if (continuityItems.length > 0) changedFields.push("continuity");
 
         const now = nowIso();
@@ -1662,6 +1693,8 @@ export function updateWork(
             work_type: workType,
             require_repro: requireRepro ? 1 : 0,
             max_verify_attempts: maxVerifyAttempts,
+            worktree_path: worktreePath,
+            branch_name: branchName,
             plan_id: parentId,
             updated_by: actor.name,
             updated_by_model: actor.model,
