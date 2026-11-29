@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Search } from "lucide-react";
+import { ArrowLeft, Search } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatRelativeTime } from "../lib/format";
 import type { TranscriptHit, TranscriptTurn } from "../lib/types";
@@ -70,21 +70,39 @@ export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorks
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      <form className="workspace-toolbar" onSubmit={handleSearch}>
-        <div className="toolbar-group" style={{ flex: 1 }}>
-          <div className="search-box" style={{ flex: 1, maxWidth: 420 }}>
+    <div className="workspace">
+      <form
+        className={`workspace-toolbar ${activeSession ? "hide-compact" : ""}`}
+        onSubmit={handleSearch}
+      >
+        <div className="toolbar-row">
+          <div className="search-box">
             <Search size={14} />
             <input
               className="input"
-              style={{ width: "100%" }}
-              placeholder="輸入關鍵字按 Enter 搜尋跨宿主對話索引…"
+              type="search"
+              aria-label="搜尋對話索引"
+              placeholder="輸入關鍵字搜尋對話…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
 
-          <select className="select" value={source} onChange={(e) => setSource(e.target.value)}>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={searching || !query.trim()}
+          >
+            {searching ? "搜尋中…" : "搜尋"}
+          </button>
+        </div>
+        <div className="toolbar-filters open">
+          <select
+            className="select"
+            aria-label="對話來源"
+            value={source}
+            onChange={(e) => setSource(e.target.value)}
+          >
             <option value="">所有宿主</option>
             <option value="claude">Claude Code</option>
             <option value="codex">Codex</option>
@@ -93,7 +111,7 @@ export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorks
           </select>
 
           {projectPath && (
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+            <label className="check-label">
               <input
                 type="checkbox"
                 checked={limitToProject}
@@ -102,14 +120,10 @@ export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorks
               僅限目前專案
             </label>
           )}
-
-          <button type="submit" className="btn btn-primary btn-sm" disabled={searching || !query.trim()}>
-            {searching ? "搜尋中…" : "搜尋"}
-          </button>
         </div>
       </form>
 
-      <div className="two-col-workspace">
+      <div className={`two-col-workspace ${activeSession ? "has-detail" : ""}`}>
         <div className="list-column">
           <div className="list-scroll">
             {!searchedOnce ? (
@@ -131,13 +145,13 @@ export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorks
                   }`}
                   onClick={() => void openSession(hit.sessionRef, Math.max(1, hit.turn - 2))}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                  <div className="row-between">
                     <span className="tag-pill">
                       {hit.source} · #{hit.turn} ({hit.role})
                     </span>
                     <span className="field-hint">{formatRelativeTime(hit.at)}</span>
                   </div>
-                  <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                  <div className="snippet">
                     {hit.snippet}
                   </div>
                 </button>
@@ -151,13 +165,36 @@ export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorks
             <div className="empty-state">選擇左側任一命中片段以閱讀完整對話上下文。</div>
           ) : (
             <>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div>
-                  <strong>{activeSession.source} 對話紀錄</strong>
-                  <div className="mono field-hint" style={{ fontSize: 11.5 }}>
+              <div className="detail-header">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon only-compact"
+                  onClick={() => setActiveSession(null)}
+                  aria-label="返回搜尋結果"
+                >
+                  <ArrowLeft size={17} />
+                </button>
+                <div className="detail-heading">
+                  <h2 className="truncate">{activeSession.source} 對話紀錄</h2>
+                  <span className="mono field-hint truncate" title={activeSession.sessionRef}>
                     {activeSession.sessionRef}
-                  </div>
+                  </span>
                 </div>
+              </div>
+
+              <div className="detail-scroll">
+                {activeSession.turns.map((turn) => (
+                  <div key={turn.turn} className="evidence-card">
+                    <div className="event-row-top">
+                      <span>
+                        <strong className="mono">#{turn.turn}</strong> · {turn.role}
+                        {turn.toolName ? ` (${turn.toolName})` : ""}
+                      </span>
+                      <span className="field-hint">{formatRelativeTime(turn.at)}</span>
+                    </div>
+                    <pre className="code-block transcript-turn">{turn.text}</pre>
+                  </div>
+                ))}
                 {activeSession.nextTurn && (
                   <button
                     type="button"
@@ -171,21 +208,6 @@ export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorks
                   </button>
                 )}
               </div>
-
-              {activeSession.turns.map((turn) => (
-                <div key={turn.turn} className="evidence-card">
-                  <div className="event-row-top">
-                    <span>
-                      <strong className="mono">#{turn.turn}</strong> · {turn.role}
-                      {turn.toolName ? ` (${turn.toolName})` : ""}
-                    </span>
-                    <span className="field-hint">{formatRelativeTime(turn.at)}</span>
-                  </div>
-                  <pre className="code-block" style={{ maxHeight: 280 }}>
-                    {turn.text}
-                  </pre>
-                </div>
-              ))}
             </>
           )}
         </div>

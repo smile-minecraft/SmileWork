@@ -1,5 +1,4 @@
 import type {
-  AgentPresence,
   EventItem,
   EvidenceOutputPayload,
   KnowledgeDetailPayload,
@@ -8,6 +7,7 @@ import type {
   KnowledgeLayer,
   KnowledgeStatus,
   KnowledgeType,
+  LiveAgentsSnapshot,
   ProjectSummary,
   ReviewVerdict,
   RiskLevel,
@@ -88,6 +88,8 @@ export const api = {
       smileworkHome: string;
     }>("/api/status"),
 
+  liveAgents: () => request<LiveAgentsSnapshot>("/api/agents/live"),
+
   listProjects: () => request<{ projects: ProjectSummary[] }>("/api/projects"),
 
   listWorks: (
@@ -100,7 +102,7 @@ export const api = {
     if (params.kind) qs.set("kind", params.kind);
     if (params.search) qs.set("search", params.search);
     qs.set("limit", "200");
-    return request<{ items: WorkItemView[]; agents: AgentPresence[] }>(
+    return request<{ items: WorkItemView[] }>(
       `/api/projects/${encodeURIComponent(projectId)}/works?${qs.toString()}`,
     );
   },

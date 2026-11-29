@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from "react";
-import { X } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { splitComma, splitLines } from "../lib/format";
 import type { RiskLevel, WorkItemView, WorkKind, WorkPriority } from "../lib/types";
+import { MarkdownEditor } from "./MarkdownEditor";
+import { Sheet } from "./Sheet";
 
 interface CreateWorkModalProps {
   projectId: string;
@@ -63,27 +64,36 @@ export function CreateWorkModal({
     }
   };
 
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <form
-        className="modal-card"
-        onClick={(e) => e.stopPropagation()}
-        onSubmit={handleSubmit}
-      >
-        <div className="modal-header">
-          <strong>建立新的 SmileWork 工作</strong>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon btn-sm"
-            onClick={onClose}
-            aria-label="關閉"
-          >
-            <X size={16} />
-          </button>
-        </div>
+  const hasInput = [title, objective, acceptanceText, scopePathsText, nonGoalsText, labelsText].some(
+    (text) => text.trim() !== "",
+  );
+  const requestClose = () => {
+    if (!hasInput || window.confirm("要放棄尚未建立的工作內容嗎？")) onClose();
+  };
 
-        <div className="modal-body">
-          {error && <div className="banner banner-error">{error}</div>}
+  return (
+    <Sheet
+      title={<strong>建立新的 SmileWork 工作</strong>}
+      label="建立新的 SmileWork 工作"
+      onClose={requestClose}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={requestClose}>
+            取消
+          </button>
+          <button
+            type="submit"
+            form="create-work-form"
+            className="btn btn-primary"
+            disabled={submitting}
+          >
+            {submitting ? "建立中…" : "建立工作"}
+          </button>
+        </>
+      }
+    >
+      <form id="create-work-form" className="form-stack" onSubmit={handleSubmit}>
+          {error && <div className="banner banner-error" role="alert">{error}</div>}
 
           <div className="field">
             <label className="field-label" htmlFor="create-title">
@@ -161,19 +171,14 @@ export function CreateWorkModal({
             </div>
           </div>
 
-          <div className="field">
-            <label className="field-label" htmlFor="create-objective">
-              目標說明
-            </label>
-            <textarea
-              id="create-objective"
-              className="textarea"
-              rows={3}
-              value={objective}
-              onChange={(e) => setObjective(e.target.value)}
-              placeholder="清楚描述這個工作要達成什麼結果…"
-            />
-          </div>
+          <MarkdownEditor
+            label="目標說明"
+            value={objective}
+            onChange={setObjective}
+            initialMode="edit"
+            maxLength={4000}
+            placeholder="清楚描述這個工作要達成什麼結果…"
+          />
 
           <div className="field">
             <label className="field-label" htmlFor="create-acceptance">
@@ -231,17 +236,7 @@ export function CreateWorkModal({
               placeholder="frontend, urgent"
             />
           </div>
-        </div>
-
-        <div className="modal-footer">
-          <button type="button" className="btn" onClick={onClose}>
-            取消
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={submitting}>
-            {submitting ? "建立中…" : "建立工作"}
-          </button>
-        </div>
       </form>
-    </div>
+    </Sheet>
   );
 }

@@ -11,10 +11,11 @@
     "start": "bun run build && bun run server/index.ts",
     "serve": "bun run server/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
-    "test": "bun test tests"
+    "test": "bun test tests ./tests/render/markdown-view.tsx"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
+    "marked": "^18.3.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "zod": "^4.6.7"

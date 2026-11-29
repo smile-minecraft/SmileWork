@@ -45,6 +45,9 @@ export const EVENT_KIND_LABELS: Record<string, string> = {
   completed: "結案",
   handoff_added: "交接筆記",
   ruling_added: "紀錄決策",
+  note: "更新",
+  handoff: "交接",
+  ruling: "決策",
 };
 
 export function formatRelativeTime(iso: string | null | undefined): string {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, FileTerminal, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import {
@@ -19,6 +19,10 @@ import type {
   WorkPriority,
   WorkStatus,
 } from "../lib/types";
+import { useDialog } from "../lib/useDialog";
+import { COMPACT_QUERY, useMediaQuery } from "../lib/useMediaQuery";
+import { MarkdownEditor } from "./MarkdownEditor";
+import { Sheet } from "./Sheet";
 
 interface WorkInspectorProps {
   projectId: string;
@@ -26,6 +30,7 @@ interface WorkInspectorProps {
   latestWorkSummary: WorkItemView | null;
   onClose: () => void;
   onMutated: () => void;
+  onUnsavedChange: (unsaved: boolean) => void;
   onNotify: (message: string, isError?: boolean) => void;
 }
 
@@ -44,10 +49,15 @@ export function WorkInspector({
   latestWorkSummary,
   onClose,
   onMutated,
+  onUnsavedChange,
   onNotify,
 }: WorkInspectorProps) {
   const [detail, setDetail] = useState<WorkDetailPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const paneRef = useRef<HTMLElement>(null);
+  const compact = useMediaQuery(COMPACT_QUERY);
+  useDialog(paneRef, compact, onClose);
   const [tab, setTab] = useState<"edit" | "evidence" | "review" | "events">("edit");
 
   // Editable form fields
@@ -98,11 +108,14 @@ export function WorkInspector({
 
   const fetchDetail = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const loaded = await api.getWorkDetail(projectId, workId);
       hydrateForm(loaded);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "讀取工作詳情失敗。", true);
+      const message = err instanceof Error ? err.message : "讀取工作詳情失敗。";
+      setLoadError(message);
+      onNotify(message, true);
     } finally {
       setLoading(false);
     }
@@ -111,6 +124,12 @@ export function WorkInspector({
   useEffect(() => {
     void fetchDetail();
   }, [fetchDetail]);
+
+  const unsaved = dirty || evidenceSummary.trim() !== "" || evidenceOutput.trim() !== "" || reviewNote.trim() !== "";
+  useEffect(() => {
+    onUnsavedChange(unsaved);
+    return () => onUnsavedChange(false);
+  }, [unsaved, onUnsavedChange]);
 
   // Detect live updates from Agents while user is viewing/editing this work
   const remoteChangedWhileEditing =
@@ -201,9 +220,11 @@ export function WorkInspector({
       await fetchDetail();
       onMutated();
     } catch (err) {
-      if (err instanceof ApiError) {
-        setConflictBanner(`${err.message}${err.nextAction ? ` — ${err.nextAction}` : ""}`);
-      }
+      setConflictBanner(
+        err instanceof ApiError
+          ? `${err.message}${err.nextAction ? ` — ${err.nextAction}` : ""}`
+          : "連線失敗，內容已保留，請稍後再試。",
+      );
     } finally {
       setSaving(false);
     }
@@ -224,9 +245,11 @@ export function WorkInspector({
       await fetchDetail();
       onMutated();
     } catch (err) {
-      if (err instanceof ApiError) {
-        setConflictBanner(`${err.message}${err.nextAction ? ` — ${err.nextAction}` : ""}`);
-      }
+      setConflictBanner(
+        err instanceof ApiError
+          ? `${err.message}${err.nextAction ? ` — ${err.nextAction}` : ""}`
+          : "連線失敗，內容已保留，請稍後再試。",
+      );
     } finally {
       setSaving(false);
     }
@@ -253,9 +276,11 @@ export function WorkInspector({
       await fetchDetail();
       onMutated();
     } catch (err) {
-      if (err instanceof ApiError) {
-        setConflictBanner(`${err.message}${err.nextAction ? ` — ${err.nextAction}` : ""}`);
-      }
+      setConflictBanner(
+        err instanceof ApiError
+          ? `${err.message}${err.nextAction ? ` — ${err.nextAction}` : ""}`
+          : "連線失敗，內容已保留，請稍後再試。",
+      );
     } finally {
       setSaving(false);
     }
@@ -270,34 +295,61 @@ export function WorkInspector({
     }
   };
 
-  if (loading && !detail) {
+  const paneProps = {
+    ref: paneRef,
+    className: "inspector-pane",
+    role: compact ? "dialog" : undefined,
+    "aria-modal": compact || undefined,
+    "aria-label": "工作檢視與編輯",
+  };
+
+  if (!detail) {
     return (
-      <section className="inspector-pane">
-        <div className="empty-state">讀取工作詳情中…</div>
+      <section {...paneProps}>
+        <div className="inspector-header">
+          <span className="field-hint break-anywhere">{workId}</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon btn-sm"
+            onClick={onClose}
+            aria-label="關閉工作面板"
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <div className="empty-state" role="status">
+          {loading ? (
+            "讀取工作詳情中…"
+          ) : (
+            <>
+              <strong>無法讀取這筆工作</strong>
+              <span className="field-hint">{loadError}</span>
+              <button type="button" className="btn" onClick={() => void fetchDetail()}>
+                <RefreshCw size={14} /> 重新讀取
+              </button>
+            </>
+          )}
+        </div>
       </section>
     );
   }
-
-  if (!detail) return null;
 
   const w = detail.work;
   const allowedStatuses = VALID_NEXT_STATUSES[w.status] ?? [w.status];
 
   return (
-    <section className="inspector-pane" aria-label="工作檢視與即時編輯器">
+    <section {...paneProps}>
       <div className="inspector-header">
-        <div style={{ minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div className="inspector-heading">
+          <div className="inline-wrap">
             <span className={`badge status-${w.status}`}>{STATUS_LABELS[w.status]}</span>
             {w.risk && <span className={`badge risk-${w.risk}`}>{RISK_LABELS[w.risk]}</span>}
-            <span className="mono field-hint" style={{ fontSize: 11.5 }}>
+            <span className="mono field-hint break-anywhere">
               v{w.version} · {w.id}
             </span>
           </div>
-          <div style={{ fontWeight: 700, fontSize: 15, marginTop: 4, wordBreak: "break-word" }}>
-            {w.title}
-          </div>
-          <div className="field-hint" style={{ marginTop: 2 }}>
+          <h2 className="inspector-title">{w.title}</h2>
+          <div className="field-hint">
             負責人：<strong>{w.owner}</strong> · 更新於 {formatRelativeTime(w.updatedAt)}
             {w.baseCommit ? ` · base ${w.baseCommit.slice(0, 7)}` : ""}
           </div>
@@ -307,16 +359,17 @@ export function WorkInspector({
           type="button"
           className="btn btn-ghost btn-icon btn-sm"
           onClick={onClose}
-          aria-label="關閉右側編輯面板"
+          aria-label="關閉工作面板"
         >
           <X size={16} />
         </button>
       </div>
 
-      <div className="inspector-tabs" role="tablist">
+      <div className="inspector-tabs" role="group" aria-label="工作面板分頁">
         <button
           type="button"
           className={`inspector-tab ${tab === "edit" ? "active" : ""}`}
+          aria-pressed={tab === "edit"}
           onClick={() => setTab("edit")}
         >
           編輯與規格{dirty ? " •" : ""}
@@ -324,6 +377,7 @@ export function WorkInspector({
         <button
           type="button"
           className={`inspector-tab ${tab === "evidence" ? "active" : ""}`}
+          aria-pressed={tab === "evidence"}
           onClick={() => setTab("evidence")}
         >
           證據 ({detail.evidence.length})
@@ -331,6 +385,7 @@ export function WorkInspector({
         <button
           type="button"
           className={`inspector-tab ${tab === "review" ? "active" : ""}`}
+          aria-pressed={tab === "review"}
           onClick={() => setTab("review")}
         >
           審查與結案
@@ -338,6 +393,7 @@ export function WorkInspector({
         <button
           type="button"
           className={`inspector-tab ${tab === "events" ? "active" : ""}`}
+          aria-pressed={tab === "events"}
           onClick={() => setTab("events")}
         >
           事件 ({detail.events.length})
@@ -346,9 +402,9 @@ export function WorkInspector({
 
       <div className="inspector-scroll">
         {remoteChangedWhileEditing && dirty && latestWorkSummary && (
-          <div className="banner banner-warning">
-            <div style={{ display: "flex", gap: 8 }}>
-              <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div className="banner banner-warning" role="alert">
+            <div className="banner-text">
+              <AlertTriangle size={16} />
               <span>
                 <strong>{latestWorkSummary.owner}</strong> 剛剛把這筆工作更新為{" "}
                 <strong className="mono">v{latestWorkSummary.version}</strong>（狀態：
@@ -362,12 +418,12 @@ export function WorkInspector({
         )}
 
         {conflictBanner && (
-          <div className="banner banner-error">
-            <div style={{ display: "flex", gap: 8 }}>
-              <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div className="banner banner-error" role="alert">
+            <div className="banner-text">
+              <ShieldAlert size={16} />
               <span>{conflictBanner}</span>
             </div>
-            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+            <div className="banner-actions">
               <button type="button" className="btn btn-sm" onClick={() => void fetchDetail()}>
                 重載
               </button>
@@ -386,8 +442,8 @@ export function WorkInspector({
 
         {tab === "edit" && (
           <>
-            <div className="field">
-              <label className="field-label">標題</label>
+            <label className="field">
+              <span className="field-label">標題</span>
               <input
                 className="input"
                 value={title}
@@ -396,11 +452,11 @@ export function WorkInspector({
                   setDirty(true);
                 }}
               />
-            </div>
+            </label>
 
             <div className="field-grid">
-              <div className="field">
-                <label className="field-label">狀態</label>
+              <label className="field">
+                <span className="field-label">狀態</span>
                 <select
                   className="select"
                   value={status}
@@ -415,10 +471,10 @@ export function WorkInspector({
                     </option>
                   ))}
                 </select>
-              </div>
+              </label>
 
-              <div className="field">
-                <label className="field-label">負責人</label>
+              <label className="field">
+                <span className="field-label">負責人</span>
                 <input
                   className="input"
                   value={owner}
@@ -427,10 +483,10 @@ export function WorkInspector({
                     setDirty(true);
                   }}
                 />
-              </div>
+              </label>
 
-              <div className="field">
-                <label className="field-label">風險等級</label>
+              <label className="field">
+                <span className="field-label">風險等級</span>
                 <select
                   className="select"
                   value={risk}
@@ -444,10 +500,10 @@ export function WorkInspector({
                   <option value="medium">中風險（medium）</option>
                   <option value="high">高風險（high）</option>
                 </select>
-              </div>
+              </label>
 
-              <div className="field">
-                <label className="field-label">優先級</label>
+              <label className="field">
+                <span className="field-label">優先級</span>
                 <select
                   className="select"
                   value={priority}
@@ -460,24 +516,23 @@ export function WorkInspector({
                   <option value="normal">一般（normal）</option>
                   <option value="low">低（low）</option>
                 </select>
-              </div>
+              </label>
             </div>
 
-            <div className="field">
-              <label className="field-label">目標說明</label>
-              <textarea
-                className="textarea"
-                rows={4}
-                value={objective}
-                onChange={(e) => {
-                  setObjective(e.target.value);
-                  setDirty(true);
-                }}
-              />
-            </div>
+            <MarkdownEditor
+              label="目標說明"
+              value={objective}
+              initialMode={w.objective ? "preview" : "edit"}
+              maxLength={4000}
+              placeholder="清楚描述這個工作要達成什麼結果…"
+              onChange={(next) => {
+                setObjective(next);
+                setDirty(true);
+              }}
+            />
 
-            <div className="field">
-              <label className="field-label">驗收條件（每行一條）</label>
+            <label className="field">
+              <span className="field-label">驗收條件（每行一條）</span>
               <textarea
                 className="textarea"
                 rows={4}
@@ -487,10 +542,10 @@ export function WorkInspector({
                   setDirty(true);
                 }}
               />
-            </div>
+            </label>
 
-            <div className="field">
-              <label className="field-label">允許修改範圍（scopePaths，每行一條）</label>
+            <label className="field">
+              <span className="field-label">允許修改範圍（scopePaths，每行一條）</span>
               <textarea
                 className="textarea mono"
                 rows={3}
@@ -500,10 +555,10 @@ export function WorkInspector({
                   setDirty(true);
                 }}
               />
-            </div>
+            </label>
 
-            <div className="field">
-              <label className="field-label">不做的事（nonGoals，每行一條）</label>
+            <label className="field">
+              <span className="field-label">不做的事（nonGoals，每行一條）</span>
               <textarea
                 className="textarea"
                 rows={2}
@@ -513,10 +568,10 @@ export function WorkInspector({
                   setDirty(true);
                 }}
               />
-            </div>
+            </label>
 
-            <div className="field">
-              <label className="field-label">標籤（逗號分隔）</label>
+            <label className="field">
+              <span className="field-label">標籤（逗號分隔）</span>
               <input
                 className="input"
                 value={labelsText}
@@ -525,14 +580,14 @@ export function WorkInspector({
                   setDirty(true);
                 }}
               />
-            </div>
+            </label>
 
             {detail.relatedKnowledge.length > 0 && (
               <div className="field">
                 <span className="field-label">自動關聯的知識決定與陷阱</span>
                 {detail.relatedKnowledge.map((k) => (
                   <div key={k.knowledgeId} className="evidence-card">
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>
+                    <div className="card-heading">
                       [{k.type}] {k.title}
                     </div>
                     <div className="field-hint">{k.description}</div>
@@ -546,10 +601,11 @@ export function WorkInspector({
         {tab === "evidence" && (
           <>
             <div className="evidence-card">
-              <strong style={{ fontSize: 13 }}>新增交接、決策或筆記</strong>
+              <strong className="card-heading">新增交接、決策或筆記</strong>
               <div className="field-grid">
                 <select
                   className="select"
+                  aria-label="證據類型"
                   value={evidenceKind}
                   onChange={(e) =>
                     setEvidenceKind(e.target.value as "note" | "handoff" | "ruling")
@@ -561,6 +617,7 @@ export function WorkInspector({
                 </select>
                 <input
                   className="input"
+                  aria-label="摘要說明"
                   placeholder="摘要說明（必填）"
                   value={evidenceSummary}
                   onChange={(e) => setEvidenceSummary(e.target.value)}
@@ -569,11 +626,12 @@ export function WorkInspector({
               <textarea
                 className="textarea"
                 rows={2}
+                aria-label="補充細節"
                 placeholder="補充細節、交接現況或決策理由（選填）"
                 value={evidenceOutput}
                 onChange={(e) => setEvidenceOutput(e.target.value)}
               />
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <div className="actions-end">
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
@@ -590,15 +648,8 @@ export function WorkInspector({
             ) : (
               detail.evidence.map((ev) => (
                 <div key={ev.evidenceId} className="evidence-card">
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <div className="row-between">
+                    <div className="inline-wrap">
                       <span
                         className={`badge ${
                           ev.serverIssued
@@ -621,10 +672,10 @@ export function WorkInspector({
                     <span className="field-hint">{formatRelativeTime(ev.createdAt)}</span>
                   </div>
 
-                  <div style={{ fontSize: 13 }}>{ev.summary}</div>
+                  <div className="card-text">{ev.summary}</div>
 
                   {ev.command && (
-                    <div className="mono field-hint" style={{ fontSize: 12 }}>
+                    <div className="mono field-hint break-anywhere">
                       $ {ev.command}
                     </div>
                   )}
@@ -664,18 +715,19 @@ export function WorkInspector({
                   <strong>
                     最近審查：{w.review.verdict}（審查者 {w.review.reviewer}）
                   </strong>
-                  {w.review.note && <div style={{ marginTop: 4 }}>{w.review.note}</div>}
+                  {w.review.note && <div className="card-text">{w.review.note}</div>}
                 </div>
               </div>
             )}
 
             <div className="evidence-card">
-              <strong style={{ fontSize: 13 }}>記錄審查結論</strong>
+              <strong className="card-heading">記錄審查結論</strong>
               <span className="field-hint">
                 高風險工作需要非負責人（owner ≠ 審查者）的 approve 才能結案。
               </span>
               <select
                 className="select"
+                aria-label="審查結論"
                 value={reviewVerdict}
                 onChange={(e) => setReviewVerdict(e.target.value as ReviewVerdict)}
               >
@@ -686,11 +738,12 @@ export function WorkInspector({
               <textarea
                 className="textarea"
                 rows={3}
+                aria-label="審查意見"
                 placeholder="寫下審查意見、風險說明或需要修正的地方…"
                 value={reviewNote}
                 onChange={(e) => setReviewNote(e.target.value)}
               />
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <div className="actions-end">
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
@@ -704,18 +757,19 @@ export function WorkInspector({
 
             {w.status !== "done" && w.status !== "cancelled" && (
               <div className="evidence-card">
-                <strong style={{ fontSize: 13 }}>結案工作（work_complete）</strong>
+                <strong className="card-heading">結案工作（work_complete）</strong>
                 <span className="field-hint">
                   系統會依風險等級自動驗證所有閘門（驗收條件、伺服器驗證證據與 diff 檢查）。
                 </span>
                 <textarea
                   className="textarea"
                   rows={2}
+                  aria-label="結案備註"
                   placeholder="結案備註（選填）"
                   value={completeNote}
                   onChange={(e) => setCompleteNote(e.target.value)}
                 />
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <div className="actions-end">
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -743,7 +797,7 @@ export function WorkInspector({
                     #{ev.sequence} · {formatRelativeTime(ev.createdAt)}
                   </span>
                 </div>
-                <div style={{ fontSize: 13 }}>
+                <div className="card-text">
                   {EVENT_KIND_LABELS[ev.kind] ?? ev.kind}
                   {ev.summary ? ` — ${ev.summary}` : ""}
                 </div>
@@ -751,10 +805,10 @@ export function WorkInspector({
             ))}
 
             <details>
-              <summary className="field-label" style={{ cursor: "pointer" }}>
+              <summary className="field-label">
                 檢視代理讀取用的完整 Brief 原文
               </summary>
-              <pre className="code-block" style={{ marginTop: 8 }}>
+              <pre className="code-block">
                 {detail.brief}
               </pre>
             </details>
@@ -767,7 +821,7 @@ export function WorkInspector({
           <span className="field-hint">
             {dirty ? "有未儲存的修改" : `與資料庫同步中（v${w.version}）`}
           </span>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div className="footer-actions">
             <button
               type="button"
               className="btn btn-sm"
@@ -789,31 +843,24 @@ export function WorkInspector({
       )}
 
       {outputModal && (
-        <div className="modal-backdrop" onClick={() => setOutputModal(null)}>
-          <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div>
-                <strong>{outputModal.summary}</strong>
-                <div className="mono field-hint" style={{ fontSize: 11.5 }}>
-                  {outputModal.command ?? "verify_run"} · {formatBytes(outputModal.totalBytes)}
-                  {outputModal.truncated ? "（僅顯示尾端 512 KB）" : ""}
-                </div>
+        <Sheet
+          wide
+          label="驗證輸出"
+          title={
+            <>
+              <strong>{outputModal.summary}</strong>
+              <div className="mono field-hint break-anywhere">
+                {outputModal.command ?? "verify_run"} · {formatBytes(outputModal.totalBytes)}
+                {outputModal.truncated ? "（僅顯示尾端 512 KB）" : ""}
               </div>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon btn-sm"
-                onClick={() => setOutputModal(null)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <pre className="code-block" style={{ maxHeight: "65vh" }}>
-                {outputModal.content || "（無輸出內容）"}
-              </pre>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+          onClose={() => setOutputModal(null)}
+        >
+          <pre className="code-block code-block-tall">
+            {outputModal.content || "（無輸出內容）"}
+          </pre>
+        </Sheet>
       )}
     </section>
   );

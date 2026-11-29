@@ -23,16 +23,28 @@ export interface ProjectSummary {
   }>;
 }
 
-export interface AgentPresence {
+export interface LiveAgentTask {
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  workId: string;
+  title: string;
+  status: WorkStatus;
+  lastActivityAt: string;
+  lastSummary: string | null;
+}
+
+export interface LiveAgent {
   actor: string;
   model: string | null;
-  inProgress: number;
-  review: number;
-  blocked: number;
-  lastSeenAt: string;
-  lastSummary: string | null;
-  lastWorkId: string | null;
-  lastEventKind: string | null;
+  lastActivityAt: string;
+  tasks: LiveAgentTask[];
+}
+
+export interface LiveAgentsSnapshot {
+  generatedAt: string;
+  windowMinutes: number;
+  agents: LiveAgent[];
 }
 
 export interface WorkReview {

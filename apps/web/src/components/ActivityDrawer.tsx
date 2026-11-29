@@ -1,8 +1,12 @@
+import { useRef } from "react";
 import { Activity, X } from "lucide-react";
 import { EVENT_KIND_LABELS, formatRelativeTime, STATUS_LABELS } from "../lib/format";
 import type { EventItem, WorkStatus } from "../lib/types";
+import { useDialog } from "../lib/useDialog";
 
 interface ActivityDrawerProps {
+  /** 較小的螢幕改成蓋在內容上的抽屜。 */
+  overlay: boolean;
   events: EventItem[];
   freshEventIds: ReadonlySet<string>;
   onSelectWork: (workId: string) => void;
@@ -10,23 +14,33 @@ interface ActivityDrawerProps {
 }
 
 export function ActivityDrawer({
+  overlay,
   events,
   freshEventIds,
   onSelectWork,
   onClose,
 }: ActivityDrawerProps) {
-  return (
-    <aside className="activity-drawer" aria-label="即時活動時間軸">
+  const ref = useRef<HTMLElement>(null);
+  useDialog(ref, overlay, onClose);
+
+  const drawer = (
+    <aside
+      ref={ref}
+      className={`activity-drawer ${overlay ? "overlay" : ""}`}
+      role={overlay ? "dialog" : undefined}
+      aria-modal={overlay || undefined}
+      aria-label="專案動態時間軸"
+    >
       <div className="drawer-header">
         <span className="drawer-title">
           <Activity size={14} />
-          即時工作動態
+          專案動態
         </span>
         <button
           type="button"
           className="btn btn-ghost btn-icon btn-sm"
           onClick={onClose}
-          aria-label="收合動態列"
+          aria-label="關閉專案動態"
         >
           <X size={14} />
         </button>
@@ -62,7 +76,7 @@ export function ActivityDrawer({
                   <span className="event-actor">
                     {event.actor}
                     {event.actorModel ? (
-                      <span className="agent-meta"> ({event.actorModel})</span>
+                      <span className="field-hint"> ({event.actorModel})</span>
                     ) : null}
                   </span>
                   <span className="event-time">
@@ -75,7 +89,7 @@ export function ActivityDrawer({
                   {event.summary ? ` — ${event.summary}` : ""}
                 </div>
                 {event.workId && (
-                  <span className="mono field-hint" style={{ fontSize: "11px" }}>
+                  <span className="mono field-hint break-anywhere">
                     {event.workId}
                   </span>
                 )}
@@ -85,5 +99,13 @@ export function ActivityDrawer({
         )}
       </div>
     </aside>
+  );
+
+  if (!overlay) return drawer;
+  return (
+    <>
+      <div className="drawer-backdrop" onClick={onClose} />
+      {drawer}
+    </>
   );
 }

@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import type { DirtyScope, EventItem } from "./types";
+import type { DirtyScope, EventItem, LiveAgentsSnapshot } from "./types";
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting";
 
 interface RealtimeMessage {
-  type: "connected" | "events" | "dirty" | "pong";
+  type: "connected" | "events" | "dirty" | "agents" | "pong";
   projectId?: string;
   projectIds?: string[];
   events?: EventItem[];
   scopes?: DirtyScope[];
+  snapshot?: LiveAgentsSnapshot;
   timestamp?: string;
 }
 
@@ -16,6 +17,9 @@ export interface UseRealtimeOptions {
   projectId: string | null;
   onEvents: (projectId: string, events: EventItem[]) => void;
   onDirty: (scopes: DirtyScope[], projectIds: string[]) => void;
+  onAgents: (snapshot: LiveAgentsSnapshot) => void;
+  /** 斷線期間的推播不會補送，重新連上後由呼叫端重新載入。 */
+  onReconnect: () => void;
 }
 
 export function useRealtime(options: UseRealtimeOptions) {
@@ -39,9 +43,15 @@ export function useRealtime(options: UseRealtimeOptions) {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        const isReconnect = attempt > 0;
         attempt = 0;
         setState("connected");
         setLastSyncAt(new Date().toISOString());
+        // 連線網址帶的是建立連線當下的專案，等待期間可能已經切換。
+        ws.send(
+          JSON.stringify({ type: "subscribe", projectId: callbacksRef.current.projectId }),
+        );
+        if (isReconnect) callbacksRef.current.onReconnect();
       };
 
       ws.onmessage = (event) => {
@@ -52,6 +62,8 @@ export function useRealtime(options: UseRealtimeOptions) {
             callbacksRef.current.onEvents(msg.projectId, msg.events);
           } else if (msg.type === "dirty" && msg.scopes?.length) {
             callbacksRef.current.onDirty(msg.scopes, msg.projectIds ?? []);
+          } else if (msg.type === "agents" && msg.snapshot) {
+            callbacksRef.current.onAgents(msg.snapshot);
           }
         } catch {
           // 忽略格式異常的訊息

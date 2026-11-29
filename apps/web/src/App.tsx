@@ -1,24 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { BookOpen, FolderKanban, MessageSquareText, Radio } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BookOpen, FolderKanban, MessageSquareText, Radio, type LucideIcon } from "lucide-react";
 import { api, setApiActor } from "./lib/api";
 import { formatBytes } from "./lib/format";
 import type {
-  AgentPresence,
   DirtyScope,
   EventItem,
+  LiveAgentsSnapshot,
   ProjectSummary,
   WorkItemView,
 } from "./lib/types";
+import { useMediaQuery, WIDE_QUERY } from "./lib/useMediaQuery";
 import { useRealtime } from "./lib/useRealtime";
 import { ActivityDrawer } from "./components/ActivityDrawer";
 import { CreateWorkModal } from "./components/CreateWorkModal";
 import { KnowledgeWorkspace } from "./components/KnowledgeWorkspace";
+import { LiveAgents } from "./components/LiveAgents";
 import { SignalsWorkspace } from "./components/SignalsWorkspace";
 import { TopBar } from "./components/TopBar";
 import { TranscriptsWorkspace } from "./components/TranscriptsWorkspace";
 import { WorkWorkspace } from "./components/WorkWorkspace";
 
 type Section = "work" | "knowledge" | "signals" | "transcripts";
+
+const SECTIONS: Array<{ id: Section; label: string; shortLabel: string; icon: LucideIcon }> = [
+  { id: "work", label: "工作看板", shortLabel: "工作", icon: FolderKanban },
+  { id: "knowledge", label: "知識庫", shortLabel: "知識", icon: BookOpen },
+  { id: "signals", label: "訊號佇列", shortLabel: "訊號", icon: Radio },
+  { id: "transcripts", label: "對話索引", shortLabel: "對話", icon: MessageSquareText },
+];
 
 interface ToastItem {
   id: string;
@@ -37,7 +46,12 @@ export function App() {
     setApiActor(saved);
     return saved;
   });
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  // 寬螢幕的動態列常駐；其他尺寸是蓋在內容上的抽屜，預設關閉。
+  const wide = useMediaQuery(WIDE_QUERY);
+  const [drawerPinned, setDrawerPinned] = useState(true);
+  const [drawerOverlay, setDrawerOverlay] = useState(false);
+  const drawerOpen = wide ? drawerPinned : drawerOverlay;
+  const setDrawerOpen = wide ? setDrawerPinned : setDrawerOverlay;
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showCompleted, setShowCompleted] = useState(false);
 
@@ -46,7 +60,8 @@ export function App() {
     localStorage.getItem("smilework-ui-project"),
   );
   const [works, setWorks] = useState<WorkItemView[]>([]);
-  const [agents, setAgents] = useState<AgentPresence[]>([]);
+  const [liveAgents, setLiveAgents] = useState<LiveAgentsSnapshot | null>(null);
+  const [liveAgentsFailed, setLiveAgentsFailed] = useState(false);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string | null>(null);
   const [statusMeta, setStatusMeta] = useState<{
@@ -66,8 +81,27 @@ export function App() {
   const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
 
+  // 目前編輯中的面板若有未儲存內容會設成 true；切換畫面前先確認，避免誤觸遺失。
+  const unsavedRef = useRef(false);
+  const handleUnsavedChange = useCallback((unsaved: boolean) => {
+    unsavedRef.current = unsaved;
+  }, []);
+  const confirmLeave = useCallback((): boolean => {
+    return !unsavedRef.current || window.confirm("有尚未儲存的修改，要放棄嗎？");
+  }, []);
+
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (unsavedRef.current) event.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    const surface = getComputedStyle(document.documentElement).getPropertyValue("--bg-surface");
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", surface.trim());
     localStorage.setItem("smilework-ui-theme", theme);
   }, [theme]);
 
@@ -109,7 +143,6 @@ export function App() {
         ]);
         if (selectedProjectIdRef.current !== projectId) return;
         setWorks(worksRes.items);
-        setAgents(worksRes.agents);
         setEvents(eventsRes.events);
       } catch (err) {
         notify(err instanceof Error ? err.message : "無法載入工作資料。", true);
@@ -118,8 +151,23 @@ export function App() {
     [showCompleted, notify],
   );
 
+  const applyLiveAgents = useCallback((incoming: LiveAgentsSnapshot) => {
+    setLiveAgentsFailed(false);
+    // HTTP 回應可能比 WebSocket 推播晚到，只採用較新的快照。
+    setLiveAgents((prev) => (prev && prev.generatedAt > incoming.generatedAt ? prev : incoming));
+  }, []);
+
+  const loadLiveAgents = useCallback(async () => {
+    try {
+      applyLiveAgents(await api.liveAgents());
+    } catch {
+      setLiveAgentsFailed(true);
+    }
+  }, [applyLiveAgents]);
+
   useEffect(() => {
     void loadProjects();
+    void loadLiveAgents();
     void api
       .getStatus()
       .then((s) =>
@@ -130,7 +178,7 @@ export function App() {
         }),
       )
       .catch(() => {});
-  }, [loadProjects]);
+  }, [loadProjects, loadLiveAgents]);
 
   useEffect(() => {
     if (!selectedProjectId) return;
@@ -199,11 +247,26 @@ export function App() {
     [loadProjects, loadProjectData],
   );
 
+  const reloadAll = useCallback(() => {
+    void loadProjects();
+    void loadLiveAgents();
+    if (selectedProjectIdRef.current) void loadProjectData(selectedProjectIdRef.current);
+    setKnowledgeTick((n) => n + 1);
+    setSignalsTick((n) => n + 1);
+  }, [loadProjects, loadLiveAgents, loadProjectData]);
+
   const { state: connectionState } = useRealtime({
     projectId: selectedProjectId,
     onEvents: handleRealtimeEvents,
     onDirty: handleRealtimeDirty,
+    onAgents: applyLiveAgents,
+    onReconnect: reloadAll,
   });
+
+  const liveProjectIds = useMemo(
+    () => new Set(liveAgents?.agents.flatMap((a) => a.tasks.map((t) => t.projectId)) ?? []),
+    [liveAgents],
+  );
 
   const selectedProject = projects.find((p) => p.projectId === selectedProjectId) ?? null;
   const activeWorkCount = works.filter(
@@ -211,22 +274,65 @@ export function App() {
   ).length;
 
   const handleManualRefresh = () => {
-    void loadProjects();
-    if (selectedProjectId) void loadProjectData(selectedProjectId);
-    setKnowledgeTick((n) => n + 1);
-    setSignalsTick((n) => n + 1);
+    reloadAll();
     notify("已重新同步最新資料。");
   };
+
+  const switchProject = (projectId: string) => {
+    if (projectId === selectedProjectId) return;
+    setSelectedProjectId(projectId);
+    setWorks([]);
+    setEvents([]);
+  };
+
+  const openSection = (next: Section) => {
+    if (next === section || !confirmLeave()) return;
+    setSection(next);
+  };
+
+  const openProject = (projectId: string) => {
+    if (projectId === selectedProjectId || !confirmLeave()) return;
+    switchProject(projectId);
+    setSelectedWorkId(null);
+  };
+
+  const openWork = (workId: string | null) => {
+    if (workId === selectedWorkId || !confirmLeave()) return;
+    setSelectedWorkId(workId);
+  };
+
+  const openTask = (projectId: string, workId: string) => {
+    const alreadyOpen =
+      section === "work" && projectId === selectedProjectId && workId === selectedWorkId;
+    if (!alreadyOpen) {
+      if (!confirmLeave()) return;
+      switchProject(projectId);
+      setSection("work");
+      setSelectedWorkId(workId);
+    }
+    setDrawerOverlay(false);
+  };
+
+  const statusLines = [
+    ...(statusMeta
+      ? [
+          `SmileWork v${statusMeta.version}`,
+          `主資料庫 ${formatBytes(statusMeta.dbBytes)}`,
+          ...(statusMeta.transcriptsBytes !== null
+            ? [`對話索引 ${formatBytes(statusMeta.transcriptsBytes)}`]
+            : []),
+        ]
+      : []),
+    ...(selectedProject ? [selectedProject.rootPath] : []),
+  ];
 
   return (
     <div className="app-shell">
       <TopBar
         projects={projects}
+        liveProjectIds={liveProjectIds}
         selectedProjectId={selectedProjectId}
-        onSelectProject={(pid) => {
-          setSelectedProjectId(pid);
-          setSelectedWorkId(null);
-        }}
+        onSelectProject={openProject}
         connectionState={connectionState}
         actor={actor}
         onChangeActor={handleActorChange}
@@ -236,87 +342,57 @@ export function App() {
         onToggleDrawer={() => setDrawerOpen((o) => !o)}
         onOpenCreateWork={() => setShowCreateModal(true)}
         onRefresh={handleManualRefresh}
+        meta={statusLines}
       />
 
-      <div className={`app-body ${drawerOpen ? "" : "drawer-collapsed"}`}>
-        <nav className="nav-rail" aria-label="主導覽">
+      <div className={`app-body ${wide && drawerOpen ? "with-drawer" : ""}`}>
+        <nav className="main-nav" aria-label="主導覽">
           <div className="nav-group">
-            <button
-              type="button"
-              className={`nav-item ${section === "work" ? "active" : ""}`}
-              onClick={() => setSection("work")}
-            >
-              <span className="nav-item-left">
-                <FolderKanban size={16} />
-                工作看板
-              </span>
-              <span className="nav-badge">{activeWorkCount}</span>
-            </button>
-
-            <button
-              type="button"
-              className={`nav-item ${section === "knowledge" ? "active" : ""}`}
-              onClick={() => setSection("knowledge")}
-            >
-              <span className="nav-item-left">
-                <BookOpen size={16} />
-                知識庫
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className={`nav-item ${section === "signals" ? "active" : ""}`}
-              onClick={() => setSection("signals")}
-            >
-              <span className="nav-item-left">
-                <Radio size={16} />
-                訊號佇列
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className={`nav-item ${section === "transcripts" ? "active" : ""}`}
-              onClick={() => setSection("transcripts")}
-            >
-              <span className="nav-item-left">
-                <MessageSquareText size={16} />
-                對話索引
-              </span>
-            </button>
+            {SECTIONS.map(({ id, label, shortLabel, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                className={`nav-item ${section === id ? "active" : ""}`}
+                aria-current={section === id ? "page" : undefined}
+                onClick={() => openSection(id)}
+              >
+                <Icon size={17} />
+                <span className="nav-label only-wide">{label}</span>
+                <span className="nav-label only-compact">{shortLabel}</span>
+                {id === "work" && activeWorkCount > 0 && (
+                  <span className="nav-badge" aria-label={`${activeWorkCount} 筆進行中`}>
+                    {activeWorkCount}
+                  </span>
+                )}
+              </button>
+            ))}
           </div>
 
           <div className="nav-footer">
-            {statusMeta && (
-              <>
-                <span className="mono">SmileWork v{statusMeta.version}</span>
-                <span>主資料庫：{formatBytes(statusMeta.dbBytes)}</span>
-                {statusMeta.transcriptsBytes !== null && (
-                  <span>對話索引：{formatBytes(statusMeta.transcriptsBytes)}</span>
-                )}
-              </>
-            )}
-            {selectedProject && (
-              <span
-                className="mono"
-                style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                title={selectedProject.rootPath}
-              >
-                {selectedProject.rootPath}
+            {statusLines.map((line) => (
+              <span key={line} className="mono truncate" title={line}>
+                {line}
               </span>
-            )}
+            ))}
           </div>
         </nav>
 
         <main className="main-pane">
+          <LiveAgents
+            snapshot={liveAgents}
+            failed={liveAgentsFailed}
+            connectionState={connectionState}
+            selectedWorkId={section === "work" ? selectedWorkId : null}
+            onOpenTask={openTask}
+            onRetry={() => void loadLiveAgents()}
+          />
+
           {section === "work" && selectedProjectId && (
             <WorkWorkspace
               projectId={selectedProjectId}
               works={works}
-              agents={agents}
               selectedWorkId={selectedWorkId}
-              onSelectWork={setSelectedWorkId}
+              onSelectWork={openWork}
               recentlyUpdatedWorkIds={recentlyUpdatedWorkIds}
               showCompleted={showCompleted}
               onToggleShowCompleted={setShowCompleted}
@@ -324,6 +400,7 @@ export function App() {
                 if (selectedProjectId) void loadProjectData(selectedProjectId);
                 void loadProjects();
               }}
+              onUnsavedChange={handleUnsavedChange}
               onNotify={notify}
             />
           )}
@@ -341,6 +418,8 @@ export function App() {
             <KnowledgeWorkspace
               projectId={selectedProjectId}
               refreshSignal={knowledgeTick}
+              onUnsavedChange={handleUnsavedChange}
+              confirmLeave={confirmLeave}
               onNotify={notify}
             />
           )}
@@ -363,11 +442,11 @@ export function App() {
 
         {drawerOpen && (
           <ActivityDrawer
+            overlay={!wide}
             events={events}
             freshEventIds={freshEventIds}
             onSelectWork={(workId) => {
-              setSection("work");
-              setSelectedWorkId(workId);
+              if (selectedProjectId) openTask(selectedProjectId, workId);
             }}
             onClose={() => setDrawerOpen(false)}
           />
@@ -381,8 +460,7 @@ export function App() {
           onClose={() => setShowCreateModal(false)}
           onCreated={(work) => {
             setShowCreateModal(false);
-            setSection("work");
-            setSelectedWorkId(work.id);
+            openTask(selectedProjectId, work.id);
             notify(`已建立工作：${work.title}`);
             void loadProjectData(selectedProjectId);
             void loadProjects();

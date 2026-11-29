@@ -78,11 +78,12 @@ export function SignalsWorkspace({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+    <div className="workspace">
       <div className="workspace-toolbar">
-        <div className="toolbar-group">
+        <div className="toolbar-filters open">
           <select
             className="select"
+            aria-label="訊號狀態"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as SignalStatus | "")}
           >
@@ -94,6 +95,7 @@ export function SignalsWorkspace({
 
           <select
             className="select"
+            aria-label="訊號類型"
             value={kindFilter}
             onChange={(e) => setKindFilter(e.target.value as SignalKind | "")}
           >
@@ -109,11 +111,12 @@ export function SignalsWorkspace({
         <span className="field-hint">共 {total} 筆訊號</span>
       </div>
 
-      <div className="work-board-scroll" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div className="evidence-card" style={{ background: "var(--bg-surface)" }}>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+      <div className="work-board-scroll signal-scroll">
+        <div className="evidence-card on-canvas">
+          <div className="signal-composer">
             <select
               className="select"
+              aria-label="新訊號類型"
               value={newKind}
               onChange={(e) => setNewKind(e.target.value as SignalKind)}
             >
@@ -126,12 +129,12 @@ export function SignalsWorkspace({
             </select>
             <input
               className="input"
-              style={{ flex: 1, minWidth: 240 }}
+              aria-label="訊號內容"
               placeholder="隨手記下代理踩到的坑、糾正或值得收斂成知識的觀察…"
               value={newContent}
               onChange={(e) => setNewContent(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleCreate();
                 }
@@ -139,7 +142,7 @@ export function SignalsWorkspace({
             />
             <button
               type="button"
-              className="btn btn-primary btn-sm"
+              className="btn btn-primary"
               disabled={saving || !newContent.trim()}
               onClick={() => void handleCreate()}
             >
@@ -151,11 +154,11 @@ export function SignalsWorkspace({
         {signals.length === 0 ? (
           <div className="empty-state">目前沒有符合條件的訊號。</div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="form-stack">
             {signals.map((sig) => (
-              <div key={sig.signalId} className="evidence-card" style={{ background: "var(--bg-surface)" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <div key={sig.signalId} className="evidence-card on-canvas">
+                <div className="row-between wrap">
+                  <div className="inline-wrap">
                     <span
                       className={`badge ${
                         sig.kind === "failure" || sig.kind === "review-reject"
@@ -172,7 +175,7 @@ export function SignalsWorkspace({
                     <span className="field-hint">{formatRelativeTime(sig.createdAt)}</span>
                   </div>
 
-                  <div style={{ display: "flex", gap: 6 }}>
+                  <div className="version-actions">
                     {sig.status !== "consumed" && (
                       <button
                         type="button"
@@ -206,12 +209,12 @@ export function SignalsWorkspace({
                   </div>
                 </div>
 
-                <div style={{ fontSize: 13.5, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>
+                <div className="signal-content">
                   {sig.content}
                 </div>
 
                 {sig.workId && (
-                  <div className="mono field-hint" style={{ fontSize: 11.5 }}>
+                  <div className="mono field-hint break-anywhere">
                     關聯工作：{sig.workId}
                   </div>
                 )}
