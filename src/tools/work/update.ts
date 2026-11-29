@@ -30,27 +30,27 @@ const inputSchema = z.object({
   parentId: z.string().min(1).max(200).nullable().optional(),
   addDependsOn: z.array(z.string().min(1).max(200)).max(100).optional(),
   removeDependsOn: z.array(z.string().min(1).max(200)).max(100).optional(),
-  workType: z.enum(WORK_TYPES).nullable().optional().describe("工作類型；null 代表未分類。"),
-  requireRepro: z.boolean().optional().describe("要求先失敗後通過的驗證證據。"),
+  workType: z.enum(WORK_TYPES).nullable().optional().describe("null 代表未分類。"),
+  requireRepro: z.boolean().optional().describe("先失敗後通過。"),
   maxVerifyAttempts: z
     .number()
     .int()
     .positive()
     .nullable()
     .optional()
-    .describe("連續驗證失敗上限；null 取消。"),
+    .describe("null 取消。"),
   worktreePath: z
     .string()
     .max(2000)
     .nullable()
     .optional()
-    .describe("工作所在的 git worktree 路徑；null 清除。"),
+    .describe("null 清除。"),
   branchName: z
     .string()
     .max(200)
     .nullable()
     .optional()
-    .describe("工作所在的 git 分支；null 清除。"),
+    .describe("null 清除。"),
   evidence: z.array(evidenceSchema).max(50).optional(),
   takeover: z.boolean().optional().describe("接手他人工作"),
   idempotencyKey: z.string().min(1).max(200).optional(),

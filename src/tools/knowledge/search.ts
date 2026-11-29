@@ -139,7 +139,7 @@ export const tool = defineTool({
   name: "knowledge_search",
   title: "搜尋知識",
   description:
-    "用子字串搜尋知識的識別碼、標題、描述與目前版本內容，只回片段與識別碼，不回全文。支援 kind、scope（project/global/all）、status 與 limit；片段長度以 snippetChars 控制。",
+    "子字串搜尋知識，只回片段；kind、scope、status、limit 可調。",
   domain: "knowledge",
   inputSchema,
   handler(input, context) {

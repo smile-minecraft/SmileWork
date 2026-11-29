@@ -15,9 +15,9 @@ const inputSchema = z.object({
   parentId: z.string().min(1).max(200).optional(),
   priority: z.enum(WORK_PRIORITIES).default("normal"),
   risk: z.enum(RISK_LEVELS).default("medium"),
-  workType: z.enum(WORK_TYPES).optional().describe("工作類型；bugfix 預設要求先失敗後通過。"),
-  requireRepro: z.boolean().optional().describe("要求重現鏈；預設依 workType。"),
-  maxVerifyAttempts: z.number().int().positive().optional().describe("連續驗證失敗上限。"),
+  workType: z.enum(WORK_TYPES).optional().describe("bugfix 預設 requireRepro（先失敗後通過）。"),
+  requireRepro: z.boolean().optional().describe("預設依 workType。"),
+  maxVerifyAttempts: z.number().int().positive().optional().describe("連續失敗上限。"),
   labels: z.array(z.string().min(1).max(64)).max(20).default([]),
   owner: z.string().min(1).max(100).optional(),
   idempotencyKey: z.string().min(1).max(200).optional(),
@@ -26,8 +26,7 @@ const inputSchema = z.object({
 export const tool = defineTool({
   name: "work_create",
   title: "建立工作",
-  description:
-    "建立一筆可被代理認領與追蹤的工作，支援驗收條件、依賴、標籤與冪等鍵。同一個 idempotencyKey 重送只會產生一筆。workType=bugfix 預設開啟 requireRepro（送審前要有同指令先失敗後通過的證據）。",
+  description: "建立工作；同 idempotencyKey 只建一筆。",
   domain: "work",
   inputSchema,
   handler: (input, context) => {

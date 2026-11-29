@@ -34,7 +34,7 @@ export const tool = defineTool({
   name: "status",
   title: "查詢健康狀態",
   description:
-    "唯讀回報伺服器版本、資料庫健康、專案解析、actor、profile、技能連結與對話索引狀態；缺少的資料庫或子系統只列警告，不會建立資料。",
+    "唯讀回報版本、資料庫、專案與子系統；缺漏只列警告。",
   domain: "status",
   inputSchema: z.object({}),
   handler: (_input, context) => {

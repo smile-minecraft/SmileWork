@@ -10,14 +10,14 @@ import {
 } from "../../verify/index.ts";
 
 const inputSchema = z.object({
-  workId: z.string().min(1).optional().describe("工作 id；與 workItemId 擇一。"),
+  workId: z.string().min(1).optional().describe("與 workItemId 擇一。"),
   workItemId: z.string().min(1).optional().describe("workId 別名。"),
   runner: z.string().min(1).describe("bun／npm／pytest／cargo／gradle／swift／script。"),
-  script: z.string().optional().describe("套件 script；script runner 用 verify／check／test，直接 runner 省略或 test。"),
+  script: z.string().optional().describe("套件 script；script runner 用 verify／check／test，直接 runner 可省略。"),
   args: z.array(z.string()).optional().describe("白名單旗標。"),
   cwd: z.string().optional().describe("專案內工作目錄。"),
   timeoutMs: z.number().int().positive().optional().describe("毫秒，上限 600000。"),
-  projectPath: z.string().optional().describe("專案路徑；省略用 SMILEWORK_PROJECT 或 cwd。"),
+  projectPath: z.string().optional().describe("省略用 SMILEWORK_PROJECT 或 cwd。"),
 });
 
 export const tool = defineTool({
