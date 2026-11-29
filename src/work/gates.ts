@@ -6,6 +6,18 @@ import type {
   WorkStatus,
 } from "../domain/work.ts";
 import {
+  CONTRACT_OVERRIDE_EXEMPTION,
+  contractMatchesPath,
+  matchingContracts,
+  missingContractVerifications,
+  verifyRunSuggestion,
+  type ContractVerificationEvidence,
+  type ContractsConfigError,
+  type MissingContractVerification,
+  type VerificationContract,
+  type VerificationContractsState,
+} from "../verify/contracts.ts";
+import {
   DIFF_HYGIENE_EXEMPTION,
   evaluateDiffHygiene,
   SCOPE_OVERRIDE_EXEMPTION,
@@ -28,6 +40,7 @@ export const WORK_ERROR_CODES = {
   serverEvidenceFailed: "SERVER_EVIDENCE_FAILED",
   serverEvidenceStale: "SERVER_EVIDENCE_STALE",
   reproEvidenceRequired: "REPRO_EVIDENCE_REQUIRED",
+  contractVerificationRequired: "CONTRACT_VERIFICATION_REQUIRED",
   diffHygieneFailed: "DIFF_HYGIENE_FAILED",
   scopeViolation: "SCOPE_VIOLATION",
   dependencyNotDone: "DEPENDENCY_NOT_DONE",
@@ -58,6 +71,12 @@ export interface EvidenceReference {
   treeFingerprint?: string | null;
   /** 伺服器執行驗證時使用的完整指令；重現鏈要求先失敗與後通過是同一條指令。 */
   command?: string | null;
+  /** verify_run 使用的 runner；非 verify_run 或舊證據為 null。 */
+  runner?: string | null;
+  /** verify_run 正規化後的 script。 */
+  script?: string | null;
+  /** verify_run 實際傳入 runner 的額外參數（已去掉執行前綴）；無法判定時為 null。 */
+  args?: string[] | null;
   summary?: string;
   outputPath?: string | null;
   createdAt?: string;
@@ -69,6 +88,8 @@ export interface WorkspaceSnapshot {
   changes: WorkspaceChanges | null;
   /** 在 git repo 內但無法檢查改動時的原因；閘門會 fail closed。 */
   changesError: string | null;
+  /** 專案根目錄宣告的驗證合約；null 代表呼叫端沒有提供專案路徑。 */
+  contracts: VerificationContractsState | null;
 }
 
 export interface DependencyReference {
@@ -108,6 +129,7 @@ const CODE_PRIORITY: Record<string, number> = {
   SERVER_EVIDENCE_FAILED: 6,
   SERVER_EVIDENCE_STALE: 6,
   REPRO_EVIDENCE_REQUIRED: 6,
+  CONTRACT_VERIFICATION_REQUIRED: 6,
   DIFF_HYGIENE_FAILED: 6,
   SCOPE_VIOLATION: 6,
   WORK_NOT_FOUND: 7,
@@ -717,6 +739,231 @@ export function diffHygieneIssues(
   return issues;
 }
 
+/** 合約閘門只需要工作的識別碼與範圍，讓 crud 的 WorkView 也能直接帶入。 */
+export interface ContractGateWork {
+  workId: string;
+  scopePaths: readonly string[];
+}
+
+export interface ContractGateInput {
+  work: ContractGateWork;
+  /** 省略或沒有合約狀態時不檢查合約。 */
+  workspace?: WorkspaceSnapshot | null;
+  evidence: readonly EvidenceReference[];
+  rulings: readonly RulingText[];
+  /** 用在訊息裡的動作，例如「送審」或「結案」。 */
+  action: string;
+}
+
+/** 合約命中但被 contract-override ruling 豁免時要寫進稽核事件的內容。 */
+export interface ContractOverrideRecord {
+  configPath: string;
+  contracts: string[];
+  matchedPaths: string[];
+  /** 設定檔格式錯誤而被豁免時的原因；正常合約為 null。 */
+  configError: string | null;
+  action: string;
+  ruling: RulingText;
+}
+
+interface ContractEvaluation {
+  state: VerificationContractsState;
+  matched: VerificationContract[];
+  matchedPaths: string[];
+  missing: MissingContractVerification[];
+  configError: ContractsConfigError | null;
+  workspaceProblem: string | null;
+  overrideRuling: RulingText | null;
+}
+
+const MAX_CONTRACT_SUGGESTIONS = 5;
+
+/** 合約豁免沿用 ruling 的 decision／rationale 關鍵字慣例。 */
+function findContractOverrideRuling(rulings: readonly RulingText[]): RulingText | null {
+  const target = CONTRACT_OVERRIDE_EXEMPTION.toLowerCase();
+  return (
+    rulings.find((ruling) =>
+      `${ruling.decision}\n${ruling.rationale}`.toLowerCase().includes(target),
+    ) ?? null
+  );
+}
+
+/** git repo 內無法確認改動或指紋時 fail closed；不是 git repo 時只比對 scopePaths。 */
+function contractWorkspaceProblem(workspace: WorkspaceSnapshot): string | null {
+  if (!workspace.git.isGitRepo) return null;
+  if (workspace.changes === null) {
+    return `無法取得工作區的改動：${workspace.changesError ?? "git 指令失敗"}`;
+  }
+  if (workspace.git.treeFingerprint === null) {
+    return "無法取得目前工作區的 git 指紋，不能確認合約驗證證據仍然有效";
+  }
+  return null;
+}
+
+function contractEvidence(
+  evidence: readonly EvidenceReference[],
+): ContractVerificationEvidence[] {
+  return evidence.map((item) => ({
+    evidenceId: item.evidenceId,
+    serverIssued: item.serverIssued,
+    passed: item.exitCode === 0 && !item.timedOut,
+    treeFingerprint: item.treeFingerprint,
+    runner: item.runner ?? null,
+    script: item.script ?? null,
+    args: item.args ?? null,
+  }));
+}
+
+function evaluateContracts(input: ContractGateInput): ContractEvaluation | null {
+  const workspace = input.workspace;
+  const state = workspace?.contracts ?? null;
+  if (!workspace || !state) return null;
+
+  const overrideRuling = findContractOverrideRuling(input.rulings);
+  if (!state.ok) {
+    return {
+      state,
+      matched: [],
+      matchedPaths: [],
+      missing: [],
+      configError: state.error,
+      workspaceProblem: null,
+      overrideRuling,
+    };
+  }
+  if (state.contracts.length === 0) return null;
+
+  const candidates = [
+    ...new Set([...(workspace.changes?.files ?? []), ...input.work.scopePaths]),
+  ];
+  const matched = matchingContracts(state.contracts, candidates);
+  const matchedPaths = candidates.filter((path) =>
+    matched.some((contract) => contractMatchesPath(contract, path)),
+  );
+  const workspaceProblem = contractWorkspaceProblem(workspace);
+  const missing =
+    workspaceProblem === null
+      ? missingContractVerifications(
+          matched,
+          contractEvidence(input.evidence),
+          workspace.git.treeFingerprint,
+        )
+      : [];
+
+  return {
+    state,
+    matched,
+    matchedPaths,
+    missing,
+    configError: null,
+    workspaceProblem,
+    overrideRuling,
+  };
+}
+
+function describeMissingVerification(item: MissingContractVerification): string {
+  const script = item.script === "" ? "" : ` ${item.script}`;
+  const args = item.args.length === 0 ? "" : ` ${item.args.join(" ")}`;
+  return `${item.contract}：${item.runner}${script}${args}`;
+}
+
+function contractConfigIssue(evaluation: ContractEvaluation): GateIssue {
+  const error = evaluation.configError!;
+  const issues = error.issues.slice(0, MAX_CONTRACT_SUGGESTIONS);
+  return {
+    code: WORK_ERROR_CODES.contractVerificationRequired,
+    message: `專案的驗證合約設定檔無法使用：${error.reason}`,
+    nextAction: `修正 ${error.configPath}（version 1，且只能使用白名單 runner／script／args）：${issues.join("；") || "檢查 JSON 格式"}；修正後重新嘗試。`,
+    data: {
+      configPath: error.configPath,
+      reason: error.reason,
+      issues: error.issues,
+    },
+  };
+}
+
+function contractWorkspaceIssue(evaluation: ContractEvaluation): GateIssue {
+  return {
+    code: WORK_ERROR_CODES.contractVerificationRequired,
+    message: `專案宣告了驗證合約，但${evaluation.workspaceProblem}。`,
+    nextAction: `確認專案是可正常讀取的 git repo（git status、git diff 可以執行）後再試一次；確實無法檢查時，用 ruling 寫明理由並在 decision 或 rationale 寫出 ${CONTRACT_OVERRIDE_EXEMPTION}。`,
+    data: {
+      configPath: evaluation.state.configPath,
+      workspaceProblem: evaluation.workspaceProblem,
+      contracts: evaluation.state.ok
+        ? evaluation.state.contracts.map((contract) => contract.name)
+        : [],
+    },
+  };
+}
+
+function contractMissingIssue(evaluation: ContractEvaluation, input: ContractGateInput): GateIssue {
+  const { missing } = evaluation;
+  const names = [...new Set(missing.map((item) => item.contract))];
+  const listed = missing.slice(0, MAX_CONTRACT_SUGGESTIONS).map(describeMissingVerification);
+  const more = missing.length > listed.length ? `；另有 ${missing.length - listed.length} 項` : "";
+  const suggestions: ReturnType<typeof verifyRunSuggestion>[] = [];
+  const seenSuggestions = new Set<string>();
+  for (const item of missing) {
+    const key = JSON.stringify([item.runner, item.script, item.args]);
+    if (seenSuggestions.has(key)) continue;
+    seenSuggestions.add(key);
+    suggestions.push(verifyRunSuggestion(input.work.workId, item));
+    if (suggestions.length >= MAX_CONTRACT_SUGGESTIONS) break;
+  }
+
+  return {
+    code: WORK_ERROR_CODES.contractVerificationRequired,
+    message: `改動命中 ${names.join("、")} 的驗證合約，但缺少目前工作區上通過的伺服器證據：${listed.join("；")}${more}。`,
+    nextAction: `先用 verify_run 補跑缺少的驗證（${suggestions.map((item) => JSON.stringify(item)).join("；")}），取得 serverIssued 且 exitCode 0 的證據後再${input.action}；確實無法執行時，用 work_update 的 ruling 證據寫明理由，並在 decision 或 rationale 寫出 ${CONTRACT_OVERRIDE_EXEMPTION}。`,
+    data: {
+      configPath: evaluation.state.configPath,
+      contracts: names,
+      matchedPaths: evaluation.matchedPaths.slice(0, MAX_REPORTED_PATHS),
+      missing: missing.map((item) => ({
+        contract: item.contract,
+        runner: item.runner,
+        script: item.script,
+        args: item.args,
+      })),
+      verifyRunSuggestions: suggestions,
+      currentTreeFingerprint: input.workspace?.git.treeFingerprint ?? null,
+    },
+  };
+}
+
+/**
+ * 路徑連動驗證合約閘門：設定了 `.smilework/verify-contracts.json` 的專案，
+ * 只要改動檔案或 scopePaths 命中合約 paths，就要求在目前工作區上具備對應的
+ * serverIssued 通過證據。設定檔壞掉時 fail closed；ruling 寫明 contract-override 可豁免。
+ */
+export function evaluateContractGate(input: ContractGateInput): GateIssue[] {
+  const evaluation = evaluateContracts(input);
+  if (!evaluation) return [];
+  if (evaluation.overrideRuling) return [];
+  if (evaluation.configError) return [contractConfigIssue(evaluation)];
+  if (evaluation.workspaceProblem) return [contractWorkspaceIssue(evaluation)];
+  if (evaluation.matched.length === 0 || evaluation.missing.length === 0) return [];
+  return [contractMissingIssue(evaluation, input)];
+}
+
+/** 回傳本次豁免的稽核內容；沒有命中合約或被豁免時為 null。 */
+export function contractOverrideRecord(
+  input: ContractGateInput,
+): ContractOverrideRecord | null {
+  const evaluation = evaluateContracts(input);
+  if (!evaluation || !evaluation.overrideRuling) return null;
+  if (evaluation.matched.length === 0 && evaluation.configError === null) return null;
+  return {
+    configPath: evaluation.state.configPath,
+    contracts: [...new Set(evaluation.matched.map((contract) => contract.name))],
+    matchedPaths: [...evaluation.matchedPaths],
+    configError: evaluation.configError?.reason ?? null,
+    action: input.action,
+    ruling: evaluation.overrideRuling,
+  };
+}
+
 /** 低風險免審查不能繞過目前在這個版本上仍然有效的 reject。 */
 function rejectedReviewIssue(work: WorkItem): GateIssue | null {
   if (work.risk === "high") return null;
@@ -778,8 +1025,7 @@ function highRiskReviewIssues(work: WorkItem): GateIssue[] {
 }
 
 /** 結案閘門：狀態、驗收、證據、依賴、高風險審查，以及中高風險的伺服器證據與 diff 衛生。 */
-export function evaluateCompletionGates(input: CompletionGateInput): GateIssue[] {
-  const issues: GateIssue[] = [];
+export function evaluateCompletionGates(input: CompletionGateInput): GateIssue[] {  const issues: GateIssue[] = [];
   const transition = transitionIssue(input.work);
   if (transition) issues.push(transition);
 
@@ -807,6 +1053,16 @@ export function evaluateCompletionGates(input: CompletionGateInput): GateIssue[]
     );
     issues.push(...diffHygieneIssues(input.workspace, input.work.scopePaths, input.rulings ?? []));
   }
+
+  issues.push(
+    ...evaluateContractGate({
+      work: input.work,
+      workspace: input.workspace,
+      evidence: input.evidence,
+      rulings: input.rulings ?? [],
+      action: "結案",
+    }),
+  );
 
   issues.push(
     ...reproEvidenceIssues(

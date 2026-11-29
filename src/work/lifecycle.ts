@@ -23,9 +23,11 @@ import {
 } from "../shared/stored-json.ts";
 import { nowIso } from "../shared/time.ts";
 import { collectWorkspaceChanges } from "../verify/diff-hygiene.ts";
+import { loadVerificationContracts, requestedRunnerArgs } from "../verify/contracts.ts";
 import { captureGitWorkspaceState } from "../verify/git-state.ts";
 import { loadWorkContinuity } from "./continuity.ts";
 import {
+  contractOverrideRecord,
   evaluateCompletionGates,
   evaluateReviewGates,
   matchAcceptanceResults,
@@ -219,6 +221,29 @@ function fingerprintFromDetails(details: Record<string, unknown> | null): string
   return typeof details.treeFingerprint === "string" ? details.treeFingerprint : null;
 }
 
+interface EvidenceVerificationFields {
+  runner: string | null;
+  script: string | null;
+  /** verify_run 實際傳入的額外參數；無法判定時 null。 */
+  args: string[] | null;
+}
+
+/**
+ * 從 verify_run 的 details 還原 runner／script／args。
+ * details.args 存的是完整 argv 尾端，這裡去掉 runner 內建前綴，讓合約能直接比對。
+ */
+function verificationFieldsFromDetails(
+  details: Record<string, unknown> | null,
+): EvidenceVerificationFields {
+  const runner = typeof details?.runner === "string" ? details.runner : null;
+  const script = typeof details?.script === "string" ? details.script : null;
+  const tail =
+    Array.isArray(details?.args) && details.args.every((arg) => typeof arg === "string")
+      ? (details.args as string[])
+      : null;
+  return { runner, script, args: requestedRunnerArgs(runner, script, tail) };
+}
+
 /** 依建立順序讀取工作的證據，閘門用最後一筆回報最近的失敗或過期證據。 */
 export function loadEvidenceReferences(
   db: Database,
@@ -246,6 +271,7 @@ export function loadEvidenceReferences(
         timedOut: details?.timedOut === true,
         treeFingerprint: fingerprintFromDetails(details),
         command: row.command,
+        ...verificationFieldsFromDetails(details),
         summary: row.summary,
         outputPath: row.outputPath,
         createdAt: row.createdAt,
@@ -262,14 +288,21 @@ export function captureWorkspaceSnapshot(
   baseCommit: string | null,
 ): WorkspaceSnapshot {
   const git = captureGitWorkspaceState(projectRoot);
-  if (!git.isGitRepo) return { git, changes: null, changesError: null };
+  const contracts = loadVerificationContracts(projectRoot);
+  if (!git.isGitRepo) return { git, changes: null, changesError: null, contracts };
   try {
-    return { git, changes: collectWorkspaceChanges(projectRoot, baseCommit), changesError: null };
+    return {
+      git,
+      changes: collectWorkspaceChanges(projectRoot, baseCommit),
+      changesError: null,
+      contracts,
+    };
   } catch (error) {
     return {
       git,
       changes: null,
       changesError: error instanceof Error ? error.message : String(error),
+      contracts,
     };
   }
 }
@@ -471,23 +504,34 @@ function completeWorkInTransaction(
   if (!work) return workNotFound(input.id);
   if (work.version !== input.expectedVersion) return versionConflict(work);
 
-  let workspace: WorkspaceSnapshot | null = null;
+  let workspace: WorkspaceSnapshot | null = prepared;
   if (
+    workspace === null &&
     options.projectRoot !== undefined &&
-    (requiresServerVerification(work.risk) || work.requireRepro)
+    needsCompletionWorkspace(work, options.projectRoot)
   ) {
-    workspace =
-      prepared ??
-      captureWorkspaceSnapshot(options.projectRoot, loadBaseCommit(db, projectId, work.workId));
+    workspace = captureWorkspaceSnapshot(
+      options.projectRoot,
+      loadBaseCommit(db, projectId, work.workId),
+    );
   }
 
+  const evidenceReferences = loadEvidenceReferences(db, projectId, work.workId);
+  const rulings = loadWorkContinuity(db, projectId, work.workId).rulings;
+  const contractOverride = contractOverrideRecord({
+    work,
+    workspace,
+    evidence: evidenceReferences,
+    rulings,
+    action: "結案",
+  });
   const issues = evaluateCompletionGates({
     work,
     acceptance: input.acceptance,
-    evidence: loadEvidenceReferences(db, projectId, work.workId),
+    evidence: evidenceReferences,
     dependencies: loadDependencies(db, work.workId),
     workspace,
-    rulings: loadWorkContinuity(db, projectId, work.workId).rulings,
+    rulings,
   });
   const primary = primaryIssue(issues);
   if (primary) return gateFailure(work, issues, primary);
@@ -529,6 +573,20 @@ function completeWorkInTransaction(
     );
 
   if (updated.changes === 0) return versionConflict(work);
+
+  if (contractOverride) {
+    insertEvent(db, projectId, {
+      kind: "contract_override",
+      actor,
+      workId: work.workId,
+      fromStatus: work.status,
+      toStatus: "done",
+      resolution: null,
+      summary: "驗證合約檢查已由 contract-override ruling 豁免。",
+      details: { ...contractOverride },
+      createdAt: completedAt,
+    });
+  }
 
   const details: Record<string, unknown> = acceptanceResults ? { acceptanceResults } : {};
   const note = input.note?.trim();
@@ -573,6 +631,19 @@ function completeWorkInTransaction(
   return result;
 }
 
+/**
+ * 低風險工作在專案宣告了驗證合約時也需要工作區快照；沒有合約時維持原本的輕量路徑。
+ * 設定檔壞掉時一律擷取，讓閘門 fail closed 並回報可修正的錯誤。
+ */
+function needsCompletionWorkspace(
+  work: { risk: RiskLevel | null; requireRepro: boolean },
+  projectRoot: string,
+): boolean {
+  if (requiresServerVerification(work.risk) || work.requireRepro) return true;
+  const contracts = loadVerificationContracts(projectRoot);
+  return !contracts.ok || contracts.contracts.length > 0;
+}
+
 function prepareCompletionWorkspace(
   db: Database,
   projectId: string,
@@ -590,9 +661,8 @@ function prepareCompletionWorkspace(
     )
     .get(input.id, projectId);
   if (!row || row.version !== input.expectedVersion) return null;
-  if (!requiresServerVerification(row.risk as RiskLevel | null) && row.require_repro !== 1) {
-    return null;
-  }
+  const work = { risk: row.risk as RiskLevel | null, requireRepro: row.require_repro === 1 };
+  if (!needsCompletionWorkspace(work, options.projectRoot)) return null;
   return captureWorkspaceSnapshot(options.projectRoot, row.base_commit);
 }
 
