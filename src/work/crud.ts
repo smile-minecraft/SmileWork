@@ -39,7 +39,9 @@ import {
   type WorkRuling,
 } from "./continuity.ts";
 import {
+  contractOverrideRecord,
   diffHygieneIssues,
+  evaluateContractGate,
   primaryIssue,
   reproEvidenceIssues,
   rulingMentions,
@@ -1633,6 +1635,13 @@ export function updateWork(
             ...requestRulings,
           ];
           const evidenceReferences = loadEvidenceReferences(db, project.projectId, input.id);
+          const contractGate = {
+            work: { workId: input.id, scopePaths },
+            workspace,
+            evidence: evidenceReferences,
+            rulings,
+            action: "送審",
+          };
           const issues = [
             ...serverEvidenceIssues(
               stricterRisk(current.risk, risk),
@@ -1645,9 +1654,23 @@ export function updateWork(
               action: "送審",
               git: workspace.git,
             }),
+            ...evaluateContractGate(contractGate),
           ];
           const primary = primaryIssue(issues);
           if (primary) throw gateError(current, issues, primary);
+
+          const contractOverride = contractOverrideRecord(contractGate);
+          if (contractOverride) {
+            appendEvent(db, {
+              projectId: project.projectId,
+              kind: "contract_override",
+              actor,
+              workId: input.id,
+              summary: "驗證合約檢查已由 contract-override ruling 豁免。",
+              details: { ...contractOverride },
+              now: nowIso(),
+            });
+          }
         }
 
         const changedFields: string[] = [];
