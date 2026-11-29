@@ -3,6 +3,13 @@ import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Actor } from "../domain/actor.ts";
+import {
+  computeKnowledgeHealth,
+  DEFAULT_CANDIDATE_LIMIT,
+  type IneffectiveKnowledgeCandidate,
+  type KnowledgeHealthReport,
+  type StaleKnowledgeCandidate,
+} from "../knowledge/health.ts";
 import { loadSmileworkConfig, type SmileworkConfig } from "../mcp/profiles.ts";
 import { actorHint, resolveActor } from "../project/actor.ts";
 import { preferRegisteredAncestor } from "../project/registry.ts";
@@ -94,6 +101,16 @@ export interface TranscriptHealth {
   error: string | null;
 }
 
+/** status 對外的輕量知識健康摘要：只帶計數與候選清單，不帶全部命中明細。 */
+export interface KnowledgeHealthSummary {
+  staleAfterDays: number;
+  activeCount: number;
+  staleCount: number;
+  ineffectiveCount: number;
+  staleCandidates: StaleKnowledgeCandidate[];
+  ineffectiveCandidates: IneffectiveKnowledgeCandidate[];
+}
+
 export interface StatusReport {
   version: { name: string; version: string };
   database: DatabaseHealth;
@@ -102,6 +119,8 @@ export interface StatusReport {
   profile: ProfileStatus;
   skills: SkillHealth;
   transcripts: TranscriptHealth;
+  /** 專案可見知識的老化與低效候選；資料庫或專案無法讀取時為 null。 */
+  knowledgeHealth: KnowledgeHealthSummary | null;
   warnings: string[];
 }
 
@@ -128,10 +147,13 @@ export function inspectStatus(options: InspectStatusOptions = {}): StatusReport 
   const config = options.config ?? loadSmileworkConfig({ env: pathsEnv, cwd });
   warnings.push(...config.warnings);
 
+  const database = inspectDatabase(pathsEnv, warnings);
+  const project = inspectProject(pathsEnv, cwd, warnings);
+
   return {
     version: { name: SERVER_NAME, version: SERVER_VERSION },
-    database: inspectDatabase(pathsEnv, warnings),
-    project: inspectProject(pathsEnv, cwd, warnings),
+    database,
+    project,
     actor: { ...actor, hint },
     profile: {
       name: config.profile,
@@ -139,7 +161,47 @@ export function inspectStatus(options: InspectStatusOptions = {}): StatusReport 
     },
     skills: inspectSkills(env, warnings),
     transcripts: inspectTranscripts(pathsEnv, warnings),
+    knowledgeHealth: inspectKnowledgeHealth(database, project, warnings),
     warnings,
+  };
+}
+
+/**
+ * 知識健康統計是 status 的輔助資訊：資料庫、專案或 JSON 內容有問題時只留警告，
+ * 不讓整份健康檢查失敗，也不會建立資料庫。
+ */
+function inspectKnowledgeHealth(
+  database: DatabaseHealth,
+  project: ProjectHealth,
+  warnings: string[],
+): KnowledgeHealthSummary | null {
+  if (database.status !== "ok" || project.status !== "resolved") return null;
+  const projectId = project.projectId;
+  if (projectId === null) return null;
+
+  let db: Database | null = null;
+  try {
+    db = new Database(database.path, { readonly: true });
+    db.exec("PRAGMA busy_timeout = 1000");
+    return summarizeKnowledgeHealth(
+      computeKnowledgeHealth(db, projectId, { limit: DEFAULT_CANDIDATE_LIMIT }),
+    );
+  } catch (error) {
+    warnings.push(`知識健康無法計算：${messageOf(error)}（${database.path}）`);
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+function summarizeKnowledgeHealth(report: KnowledgeHealthReport): KnowledgeHealthSummary {
+  return {
+    staleAfterDays: report.staleAfterDays,
+    activeCount: report.activeCount,
+    staleCount: report.staleCount,
+    ineffectiveCount: report.ineffectiveCount,
+    staleCandidates: report.staleCandidates,
+    ineffectiveCandidates: report.ineffectiveCandidates,
   };
 }
 

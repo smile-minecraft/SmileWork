@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { recordBriefHits } from "../../knowledge/health.ts";
 import { defineTool } from "../../mcp/define-tool.ts";
 import {
   getWorkDetail,
@@ -22,7 +23,17 @@ export const tool = defineTool({
   handler: (input, context) => {
     const parsed = parseToolInput(inputSchema, input);
     const project = requireWorkProject(context);
-    const detail = getWorkDetail(context.db(), project.projectId, parsed.id);
+    const db = context.db();
+    const detail = getWorkDetail(db, project.projectId, parsed.id);
+
+    // 記錄這次 brief 帶出的知識命中；寫入失敗不影響唯讀流程。
+    recordBriefHits(db, {
+      projectId: project.projectId,
+      workId: detail.work.id,
+      actor: context.actor,
+      knowledge: detail.relatedKnowledge,
+    });
+
     if (parsed.format === "brief") {
       return ok("已產生派工說明。", {
         id: detail.work.id,

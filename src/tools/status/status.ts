@@ -10,12 +10,24 @@ const DATABASE_LABELS: Record<DatabaseHealthStatus, string> = {
   unavailable: "無法讀取",
 };
 
+type KnowledgeHealthSummary = NonNullable<StatusReport["knowledgeHealth"]>;
+
+/** 有候選時才在摘要加一句，避免日常輸出變長。 */
+function knowledgeHealthNote(health: KnowledgeHealthSummary | null): string {
+  if (health === null) return "";
+  const parts: string[] = [];
+  if (health.staleCount > 0) parts.push(`${health.staleCount} 筆過時知識候選`);
+  if (health.ineffectiveCount > 0) parts.push(`${health.ineffectiveCount} 筆低效規則候選`);
+  if (parts.length === 0) return "";
+  return `，知識健康有 ${parts.join("、")}（用 consolidate 提示整理）`;
+}
+
 function summarize(report: StatusReport): string {
   const database = DATABASE_LABELS[report.database.status];
   const project =
     report.project.status === "resolved" ? ` ${report.project.projectId}` : "未解析";
   const warningCount = report.warnings.length;
-  return `smilework ${report.version.version}：資料庫${database}，專案${project}，profile ${report.profile.name}，${warningCount} 個警告。`;
+  return `smilework ${report.version.version}：資料庫${database}，專案${project}，profile ${report.profile.name}，${warningCount} 個警告${knowledgeHealthNote(report.knowledgeHealth)}。`;
 }
 
 export const tool = defineTool({
