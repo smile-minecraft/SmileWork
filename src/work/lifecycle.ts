@@ -11,6 +11,7 @@ import type {
   WorkResolution,
   WorkReview,
   WorkStatus,
+  WorkType,
 } from "../domain/work.ts";
 import { newId, sha256Hex } from "../shared/hash.ts";
 import { fail, ok, type ToolResult } from "../shared/result.ts";
@@ -76,6 +77,9 @@ interface WorkRow {
   scope_paths: string;
   acceptance: string;
   risk: string | null;
+  work_type: string | null;
+  require_repro: number;
+  max_verify_attempts: number | null;
   review: string | null;
   reviewed_version: number | null;
   acceptance_results: string | null;
@@ -90,6 +94,7 @@ interface EvidenceRow {
   evidenceId: string;
   serverIssued: number;
   exitCode: number | null;
+  command: string | null;
   summary: string;
   outputPath: string | null;
   createdAt: string;
@@ -186,6 +191,9 @@ function mapWorkRow(row: WorkRow): WorkItem {
     scopePaths: parseStringArray(row.scope_paths, row.work_id, "scope_paths"),
     acceptance: parseStringArray(row.acceptance, row.work_id, "acceptance"),
     risk: row.risk as RiskLevel | null,
+    workType: row.work_type as WorkType | null,
+    requireRepro: row.require_repro === 1,
+    maxVerifyAttempts: row.max_verify_attempts,
     review: parseReview(row.review, row.reviewed_version, row.work_id),
     acceptanceResults: parseAcceptanceResults(row.acceptance_results, row.work_id),
     version: row.version,
@@ -220,7 +228,7 @@ export function loadEvidenceReferences(
   return db
     .query<EvidenceRow, [string, string]>(
       `SELECT evidence_id AS evidenceId, server_issued AS serverIssued, exit_code AS exitCode,
-              summary, output_path AS outputPath, created_at AS createdAt, details
+              command, summary, output_path AS outputPath, created_at AS createdAt, details
        FROM evidence WHERE project_id = ? AND work_id = ?
        ORDER BY created_at, rowid`,
     )
@@ -237,6 +245,7 @@ export function loadEvidenceReferences(
         exitCode: row.exitCode,
         timedOut: details?.timedOut === true,
         treeFingerprint: fingerprintFromDetails(details),
+        command: row.command,
         summary: row.summary,
         outputPath: row.outputPath,
         createdAt: row.createdAt,
@@ -463,7 +472,10 @@ function completeWorkInTransaction(
   if (work.version !== input.expectedVersion) return versionConflict(work);
 
   let workspace: WorkspaceSnapshot | null = null;
-  if (options.projectRoot !== undefined && requiresServerVerification(work.risk)) {
+  if (
+    options.projectRoot !== undefined &&
+    (requiresServerVerification(work.risk) || work.requireRepro)
+  ) {
     workspace =
       prepared ??
       captureWorkspaceSnapshot(options.projectRoot, loadBaseCommit(db, projectId, work.workId));
@@ -475,7 +487,7 @@ function completeWorkInTransaction(
     evidence: loadEvidenceReferences(db, projectId, work.workId),
     dependencies: loadDependencies(db, work.workId),
     workspace,
-    rulings: workspace ? loadWorkContinuity(db, projectId, work.workId).rulings : [],
+    rulings: loadWorkContinuity(db, projectId, work.workId).rulings,
   });
   const primary = primaryIssue(issues);
   if (primary) return gateFailure(work, issues, primary);
@@ -569,12 +581,18 @@ function prepareCompletionWorkspace(
 ): WorkspaceSnapshot | null {
   if (options.projectRoot === undefined || db.inTransaction) return null;
   const row = db
-    .query<{ risk: string | null; base_commit: string | null; version: number }, [string, string]>(
-      "SELECT risk, base_commit, version FROM work_items WHERE work_id = ? AND project_id = ?",
+    .query<
+      { risk: string | null; require_repro: number; base_commit: string | null; version: number },
+      [string, string]
+    >(
+      `SELECT risk, require_repro, base_commit, version
+       FROM work_items WHERE work_id = ? AND project_id = ?`,
     )
     .get(input.id, projectId);
   if (!row || row.version !== input.expectedVersion) return null;
-  if (!requiresServerVerification(row.risk as RiskLevel | null)) return null;
+  if (!requiresServerVerification(row.risk as RiskLevel | null) && row.require_repro !== 1) {
+    return null;
+  }
   return captureWorkspaceSnapshot(options.projectRoot, row.base_commit);
 }
 

@@ -57,12 +57,14 @@ describe("work_create 與 work_get", () => {
           "id",
           "kind",
           "labels",
+          "maxVerifyAttempts",
           "nonGoals",
           "objective",
           "owner",
           "parentId",
           "priority",
           "projectId",
+          "requireRepro",
           "resolution",
           "review",
           "risk",
@@ -71,6 +73,7 @@ describe("work_create 與 work_get", () => {
           "title",
           "updatedAt",
           "version",
+          "workType",
         ].sort(),
       );
 

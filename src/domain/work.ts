@@ -11,6 +11,10 @@ export type WorkResolution = (typeof WORK_RESOLUTIONS)[number];
 export const WORK_KINDS = ["task", "plan"] as const;
 export type WorkKind = (typeof WORK_KINDS)[number];
 
+/** 工作類型只用來決定驗證閘門的預設值，不影響狀態機。 */
+export const WORK_TYPES = ["feature", "bugfix", "refactor", "chore"] as const;
+export type WorkType = (typeof WORK_TYPES)[number];
+
 export const RISK_LEVELS = ["low", "medium", "high"] as const;
 export type RiskLevel = (typeof RISK_LEVELS)[number];
 
@@ -70,6 +74,12 @@ export interface WorkItem {
   scopePaths: string[];
   acceptance: string[];
   risk: RiskLevel | null;
+  /** 工作類型；舊資料為 null。 */
+  workType: WorkType | null;
+  /** 送審與結案是否要求先有失敗證據、修正後再通過。 */
+  requireRepro: boolean;
+  /** 驗證失敗次數上限；null 代表不設限。 */
+  maxVerifyAttempts: number | null;
   review: WorkReview | null;
   acceptanceResults: AcceptanceResults | null;
   version: number;
