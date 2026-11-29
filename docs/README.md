@@ -10,6 +10,7 @@
 - [Codex](hosts/codex.md)
 - [Pi](hosts/pi.md)
 - [整理代理](hosts/curator.md)
+- [驗證合約](verify-contracts.md)：`.smilework/verify-contracts.json` v1 的路徑連動驗證設定、白名單與豁免。
 
 ## 公開規格
 

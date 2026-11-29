@@ -1,5 +1,35 @@
 # 變更紀錄
 
+## 0.4.0 - 2026-11-29
+
+這個版本把驗證閘門延伸到重現鏈、驗收條件與路徑合約，加入本機看板 SmileWork Studio，並讓工作綁定 worktree／分支、知識累積命中與老化訊號。
+
+### 新增
+
+- Red-Green 重現鏈：`work_create` 與 `work_update` 新增 `workType`、`requireRepro`、`maxVerifyAttempts`，`workType: "bugfix"` 建立時預設開啟 `requireRepro`。開啟後，送審與結案要求同一條驗證指令先有伺服器簽發的失敗證據，程式碼改過後再通過，且 git 工作區指紋必須不同；`repro-override` ruling 可豁免。
+- 驗證迴圈熔斷：`verify_run` 把失敗輸出的重點正規化後算出 `errorSignature`。同一工作連續 3 次失敗且簽章相同、期間工作區指紋有變，或連續／累計失敗達到 `maxVerifyAttempts` 時，`verify_run` 會把 `in_progress` 工作轉成 `blocked`，回傳 `loopBreaker` 資訊並寫入稽核事件。
+- 路徑連動驗證合約：專案根目錄的 `.smilework/verify-contracts.json`（version 1）宣告路徑與必要的白名單驗證。改動檔案或 `scopePaths` 命中時，送審與結案（含低風險）要求在目前工作區指紋上有對應 runner／script／args 的伺服器通過證據；設定檔會先以 schema 與既有 runner 白名單檢查，壞檔 fail closed；`contract-override` ruling 可豁免並留下稽核事件。
+- SmileWork Studio 本機看板：`apps/web` 提供以 Bun 與 React 寫成的本機 Web App，`bun run ui` 建置後啟動只綁定 `127.0.0.1` 的伺服器，透過 WebSocket 即時推播工作、知識、訊號與對話索引。跨專案顯示 30 分鐘內有異動的代理與工作，可直接跳到該工作；知識支援安全 Markdown 編輯、工具列與分割預覽，手機與平板有對應版面，未儲存的編輯會先確認，知識版本衝突不會蓋掉草稿。
+- 工作與 git worktree 綁定：`work_update` 可記錄 `worktreePath` 與 `branchName`，`work_get`、`work_list`、`work_ready` 會帶出綁定資訊。
+- `work_ready` 範圍衝突提示：每個可開始的工作附上與同專案進行中工作 `scopePaths` 的交集（`scopeConflicts`）；`excludeConflicting` 可濾掉衝突候選，並以 `excludedConflicts` 回報被排除的數量。
+- 知識命中與健康候選：`work_get` 產生 brief 時，把帶出的知識寫成 `brief_hit` 使用事件（寫入失敗不影響讀取）。`status` 提供輕量的 `knowledgeHealth` 摘要，整理提示列出超過 30 天未命中的過時知識，以及帶入工作後仍被 reject／concerns 或新增訊號的低效規則候選，只揭露給整理代理，不會自動退役。
+
+### 變更
+
+- 驗收條件在工作離開 `open` 後凍結；變更需在同一次 `work_update` 附上含 `acceptance-change` 的 ruling，並記錄 `acceptance_changed` 事件，否則回 `ACCEPTANCE_FROZEN`。
+- `verify_run` 的失敗證據附上 `errorSignature`，並在熔斷時回傳 `loopBreaker`；`work_get` 的 brief 會列出工作類型與重現鏈要求。
+- `work_update` 的 `worktreePath`、`branchName` 可設為 null 清除；brief 會列出目前綁定的 worktree 與分支。
+- `work_ready` 啟用 `excludeConflicting` 時，衝突候選不會先佔用 `limit` 名額，過濾後才套用上限。
+- `worker` profile 的工具數與 token 預算不變（12 個工具，`tools/list` 仍在 3,000 token 以內），三個 profile 維持 12／15／21。
+
+### 已知限制
+
+- 驗證合約只讀專案根目錄的固定路徑 `.smilework/verify-contracts.json`，不支援多檔合併或繼承；也不是 CI 的替代品。
+- 重現鏈在非 git 專案只比對指令與先後順序，沒有工作區指紋可以確認程式碼真的改過。
+- 知識健康只提供候選與計數，不會自動退役、改寫或排程背景整理。
+- `work_ready` 的衝突偵測只看同專案進行中工作與非空 `scopePaths`；範圍留空的工作不會互相阻擋。
+- SmileWork Studio 目前從原始碼啟動，npm 套件的 `files` 不含 `apps/web`；伺服器只綁定 loopback，沒有遠端存取。
+
 ## 0.3.0 - 2026-11-23
 
 這個版本把送審與結案的證據閘門收緊，讓改動可追查，並降低多代理同時操作時的資料庫爭用。
