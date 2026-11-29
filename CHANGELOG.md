@@ -1,16 +1,23 @@
 # 變更紀錄
 
-## Unreleased
+## 0.4.1 - 2026-11-30
+
+這個版本補上審查基準同步機制：功能分支 rebase 或 merge 到新上游後，可由伺服器把工作的 `baseCommit` 前進到受信任上游與 HEAD 的 merge-base，避免上游帶入的改動卡住送審與結案。
 
 ### 新增
 
-- `work_update` 支援 `refreshBaseCommit: true`：由伺服器以受信任 remote-tracking 上游分支與目前 HEAD 的 merge-base 前進審查基準，不接受呼叫端指定任意 commit；更新會記錄 `base_commit_refreshed` 事件並增加工作版本。
-- 送審與結案在範圍或衛生問題全部只來自上游時回 `BASE_BEHIND_UPSTREAM`，附上新舊基準、上游 ref 與受影響檔案，提示先刷新基準。
+- `work_update` 新增 `refreshBaseCommit: true`：由伺服器以受信任 remote-tracking 上游（`refs/remotes/*` 的預設分支）與目前 HEAD 的 merge-base 前進審查基準，不接受呼叫端指定 commit；基準變更時會寫入 `base_commit_refreshed` 事件並增加工作版本。
+- 送審與結案階段若所有阻擋的 scope 或 diff 衛生問題都只來自上游，回傳 `BASE_BEHIND_UPSTREAM` 並附上新舊基準、上游 ref 與受影響檔案，提示先同步基準。
 
 ### 變更
 
-- `work_update` 改為嚴格輸入 schema，未知欄位（包含直接傳 `baseCommit`）回 `VALIDATION_ERROR`，不再默默忽略。
-- 宿主文件補充平行代理的獨立 worktree 規則，以及大型 Swift 驗證的 timeout、暖編譯與 `--filter` 用法。
+- `work_update` 改為嚴格輸入 schema，傳入未知欄位（包含直接傳 `baseCommit`）時回傳 `VALIDATION_ERROR`，不再默默忽略。
+- 宿主文件補充平行代理的獨立 worktree 規則，以及大型 Swift 專案驗證的 timeout、暖編譯與 `--filter` 用法。
+
+### 已知限制
+
+- `refreshBaseCommit` 只接受 `refs/remotes/*` 的受信任預設分支（`origin/HEAD`、`main`、`master`）；沒有可用 remote-tracking ref 的 repo 會回傳 `UPSTREAM_NOT_FOUND`。
+- 基準刷新只會前進：候選基準早於目前 `baseCommit` 時回傳 `BASE_COMMIT_NOT_FORWARD`，不會把審查範圍往後退。
 
 ## 0.4.0 - 2026-11-29
 
