@@ -8,6 +8,7 @@ import {
   type KnowledgeHealthReport,
   type StaleKnowledgeCandidate,
 } from "../knowledge/health.ts";
+import { storedSignalStatuses } from "../signal/store.ts";
 import { textPrompt, withPromptContext } from "./shared.ts";
 
 export const CONSOLIDATE_SCOPES = ["project", "global", "all"] as const;
@@ -49,14 +50,18 @@ function knowledgeScopeClause(
   };
 }
 
+/** 未處理訊號在資料表裡的狀態值；與 signal_list 的 status=new 共用同一份映射。 */
+const UNCONSUMED_STORED_STATUSES = storedSignalStatuses("new");
+
 function countSignals(db: Database, scope: ConsolidateScope, projectId: string | null): number {
   const clause = signalScopeClause(scope, projectId);
+  const placeholders = UNCONSUMED_STORED_STATUSES.map(() => "?").join(", ");
   const row = db
     .query<{ n: number }, string[]>(
       `SELECT COUNT(*) AS n FROM signals
-       WHERE status IN ('open', 'triaged') AND ${clause.sql}`,
+       WHERE status IN (${placeholders}) AND ${clause.sql}`,
     )
-    .get(...clause.params);
+    .get(...UNCONSUMED_STORED_STATUSES, ...clause.params);
   return row?.n ?? 0;
 }
 
@@ -110,7 +115,7 @@ export function renderConsolidatePrompt(input: {
     `目前有 ${input.signalCount} 筆未處理訊號、${input.knowledgeCount} 筆使用中的知識。`,
     "",
     "## 步驟",
-    "1. 用 signal_list 讀取 open 與 triaged 訊號，必要時用 transcript_search、transcript_read 找原始對話。",
+    "1. 用 signal_list 讀取未處理訊號（status: new），必要時用 transcript_search、transcript_read 找原始對話。",
     "2. 用 knowledge_search 確認是否已有相同主題；重複時用 knowledge_write 的 expectedVersion 更新，不要建立重複項目。",
     "3. 只寫有來源支持的事實；在內容註明來源訊號或對話，並用 sourceSignalIds 連結。",
     "4. 寫入後用 knowledge_read 確認版本內容；需要回溯時用 knowledge_history。",

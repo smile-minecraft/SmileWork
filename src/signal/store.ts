@@ -30,6 +30,14 @@ const STORED_STATUSES_BY_SIGNAL_STATUS: Readonly<Record<SignalStatus, readonly s
   dismissed: ["dismissed"],
 };
 
+/**
+ * 查詢端要用的資料表狀態值。需要依狀態過濾時一律經過這裡組參數化 SQL，
+ * 不要自己寫死字面值；儲存詞彙調整時才不會有某個查詢靜默查不到資料。
+ */
+export function storedSignalStatuses(status: SignalStatus): readonly string[] {
+  return STORED_STATUSES_BY_SIGNAL_STATUS[status];
+}
+
 const SIGNAL_STATUS_BY_STORED_STATUS: Readonly<Record<string, SignalStatus>> = {
   new: "new",
   open: "new",
@@ -344,7 +352,7 @@ export function listSignals(db: Database, query: ListSignalsQuery): ListSignalsR
   }
 
   if (query.status !== undefined) {
-    const statuses = STORED_STATUSES_BY_SIGNAL_STATUS[query.status];
+    const statuses = storedSignalStatuses(query.status);
     conditions.push(`status IN (${statuses.map(() => "?").join(", ")})`);
     params.push(...statuses);
   }
