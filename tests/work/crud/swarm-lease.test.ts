@@ -227,4 +227,74 @@ describe("蜂群租約認領與續期", () => {
       expect(leaseExpiredEvents(context.openDb, work.id)).toHaveLength(0);
     });
   });
+
+  test("過期接手但沒帶新租約時，清掉前任的租約與子會話，不再列為過期", async () => {
+    await withWorkTools(async (context) => {
+      const work = expectOk(
+        await context.call("work_create", { title: "接手不續租", scopePaths: ["src/lease"] }),
+      ).data.work;
+      expectOk(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: 1,
+          status: "in_progress",
+          leaseTtlSeconds: 60,
+          workerSessionId: "ses-dead",
+        }),
+      );
+      expireLease(context.openDb, work.id, "2000-01-01T00:00:00.000Z");
+
+      const takenOver = expectOk(
+        await context.callAs("other", "work_update", {
+          id: work.id,
+          expectedVersion: 2,
+          takeover: true,
+        }),
+      ).data.work;
+
+      expect(takenOver.owner).toBe("other");
+      expect(takenOver.leaseExpiresAt).toBeNull();
+      expect(takenOver.workerSessionId).toBeNull();
+      expect(leaseExpiredEvents(context.openDb, work.id)).toHaveLength(1);
+
+      const ready = expectOk(await context.call("work_ready", {})).data;
+      expect(ready.expiredLeases).toHaveLength(0);
+    });
+  });
+
+  test("離開進行中後重新認領，沒帶租約時不沿用上一輪的租約與子會話", async () => {
+    await withWorkTools(async (context) => {
+      const work = expectOk(await context.call("work_create", { title: "重新認領" })).data.work;
+      const claimed = expectOk(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: 1,
+          status: "in_progress",
+          leaseTtlSeconds: 60,
+          workerSessionId: "ses-old",
+        }),
+      ).data.work;
+      const blocked = expectOk(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: claimed.version,
+          status: "blocked",
+        }),
+      ).data.work;
+      expireLease(context.openDb, work.id, "2000-01-01T00:00:00.000Z");
+
+      const reclaimed = expectOk(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: blocked.version,
+          status: "in_progress",
+        }),
+      ).data.work;
+
+      expect(reclaimed.leaseExpiresAt).toBeNull();
+      expect(reclaimed.workerSessionId).toBeNull();
+      const ready = expectOk(await context.call("work_ready", {})).data;
+      expect(ready.expiredLeases).toHaveLength(0);
+    });
+  });
 });

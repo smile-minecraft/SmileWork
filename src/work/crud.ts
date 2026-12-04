@@ -1690,20 +1690,27 @@ export function updateWork(
             ? current.branchName
             : normalizeOptionalText(input.branchName);
 
-        // 租約只在工作進行中時寫入：認領（轉入 in_progress）或 owner 帶 TTL 續期。
+        // 租約屬於「這一輪進行中的這位 owner」。新一輪認領（轉入 in_progress）或換手時從頭設定，
+        // 沒帶 TTL／session 就清空，避免沿用前任或上一輪的過期租約；同一位 owner 帶 TTL 則是續期。
         // 離開 in_progress 不清除租約欄位；所有租約查詢都以 status = 'in_progress' 過濾。
-        const claimingLease = status === "in_progress" && current.status !== "in_progress";
-        const renewingLease =
+        const leaseRoundStarts =
           status === "in_progress" &&
-          current.status === "in_progress" &&
+          (current.status !== "in_progress" || owner !== current.owner);
+        const renewingLease =
+          !leaseRoundStarts &&
+          status === "in_progress" &&
           owner === actor.name &&
-          input.leaseTtlSeconds !== undefined;
-        const leaseWritten =
-          leaseTtlSeconds !== null && status === "in_progress" && (claimingLease || renewingLease);
-        const leaseExpiresAt = leaseWritten
-          ? new Date(Date.parse(requestTime) + leaseTtlSeconds * 1000).toISOString()
-          : current.leaseExpiresAt;
-        const effectiveWorkerSessionId = workerSessionId ?? current.workerSessionId;
+          leaseTtlSeconds !== null;
+        const freshLease =
+          leaseTtlSeconds === null
+            ? null
+            : new Date(Date.parse(requestTime) + leaseTtlSeconds * 1000).toISOString();
+        const leaseExpiresAt =
+          leaseRoundStarts || renewingLease ? freshLease : current.leaseExpiresAt;
+        const leaseWritten = leaseExpiresAt !== current.leaseExpiresAt;
+        const effectiveWorkerSessionId = leaseRoundStarts
+          ? workerSessionId
+          : (workerSessionId ?? current.workerSessionId);
 
         let parentId = current.parentId;
         if (input.parentId !== undefined) {
@@ -1820,7 +1827,9 @@ export function updateWork(
         if (input.worktreePath !== undefined) changedFields.push("worktreePath");
         if (input.branchName !== undefined) changedFields.push("branchName");
         if (leaseWritten) changedFields.push("leaseExpiresAt");
-        if (input.workerSessionId !== undefined) changedFields.push("workerSessionId");
+        if (effectiveWorkerSessionId !== current.workerSessionId) {
+          changedFields.push("workerSessionId");
+        }
         if (baseRefresh?.changed === true) changedFields.push("baseCommit");
         if (continuityItems.length > 0) changedFields.push("continuity");
 
