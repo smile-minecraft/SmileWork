@@ -98,7 +98,7 @@ describe("工作類型與驗證設定", () => {
       // 模擬 migration 前寫入的資料列：只填舊欄位。
       const db = context.openDb();
       try {
-        expect(schemaVersion(db)).toBe(5);
+        expect(schemaVersion(db)).toBe(6);
         expect(migrate(db)).toBe(0);
 
         const now = new Date().toISOString();

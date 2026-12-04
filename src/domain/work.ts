@@ -86,6 +86,12 @@ export interface WorkItem {
   worktreePath?: string | null;
   /** 工作所在的 git 分支；未綁定或由未載入欄位的舊路徑讀取時為 null。 */
   branchName?: string | null;
+  /** 執行該工作的子會話；未綁定租約或由未載入欄位的舊路徑讀取時為 null。 */
+  workerSessionId?: string | null;
+  /** 租約到期時間；未綁定租約或由未載入欄位的舊路徑讀取時為 null。 */
+  leaseExpiresAt?: string | null;
+  /** 結案時記錄的 commit；未結案或由未載入欄位的舊路徑讀取時為 null。 */
+  completedCommit?: string | null;
   version: number;
   createdAt: string;
   updatedAt: string;

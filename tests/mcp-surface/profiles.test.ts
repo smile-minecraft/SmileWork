@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import {
   loadSmileworkConfig,
@@ -9,6 +9,7 @@ import {
   profileToolNames,
 } from "../../src/mcp/profiles.ts";
 import { TOOL_DEFINITIONS, TOOL_NAMES } from "../../src/mcp/registry.ts";
+import { resolveWorkbeeDataDir } from "../../src/shared/paths.ts";
 import { createGitRepo } from "../helpers/git.ts";
 import { withTempHome } from "../helpers/temp.ts";
 import { CURATOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./helpers.ts";
@@ -214,6 +215,76 @@ describe("兩層設定檔", () => {
       expect(config.warnings[0]).toContain("未知");
       expect(config.warnings[0]).toContain("knowlege_read");
       expect(config.warnings[0]).not.toContain("knowledge_read");
+    });
+  });
+});
+
+describe("WorkBee 資料目錄解析", () => {
+  test("四層優先序：SMILEWORK_WORKBEE_DATA_DIR > WORKBEE_DATA_DIR > config.jsonc > ~/.workbee", async () => {
+    await withTempHome("workbee-dir-order", async (home, root) => {
+      const explicit = join(root, "explicit");
+      const fallback = join(root, "fallback");
+      const configured = join(root, "configured");
+
+      expect(resolveWorkbeeDataDir({ SMILEWORK_WORKBEE_DATA_DIR: explicit }, home)).toBe(explicit);
+      expect(resolveWorkbeeDataDir({ WORKBEE_DATA_DIR: fallback }, home)).toBe(fallback);
+      expect(
+        resolveWorkbeeDataDir({ SMILEWORK_WORKBEE_DATA_DIR: explicit, WORKBEE_DATA_DIR: fallback }, home),
+      ).toBe(explicit);
+      expect(resolveWorkbeeDataDir({ SMILEWORK_HOME: home }, home)).toBe(join(home, ".workbee"));
+
+      await mkdir(home, { recursive: true });
+      await writeFile(join(home, "config.jsonc"), `{"workbeeDataDir": "${configured}"}\n`, "utf8");
+      expect(resolveWorkbeeDataDir({ SMILEWORK_HOME: home }, home)).toBe(configured);
+      expect(resolveWorkbeeDataDir({ SMILEWORK_HOME: home, WORKBEE_DATA_DIR: fallback }, home)).toBe(
+        fallback,
+      );
+    });
+  });
+
+  test("空字串視為未設定，展開 ~ 且不建立目錄", async () => {
+    await withTempHome("workbee-dir-blank", async (home) => {
+      await mkdir(home, { recursive: true });
+      await writeFile(join(home, "config.jsonc"), `{"workbeeDataDir": "  "}\n`, "utf8");
+      const blankEnv = { SMILEWORK_HOME: home, SMILEWORK_WORKBEE_DATA_DIR: "", WORKBEE_DATA_DIR: "   " };
+      const resolved = resolveWorkbeeDataDir(blankEnv, home);
+      expect(resolved).toBe(join(home, ".workbee"));
+      expect(existsSync(resolved)).toBe(false);
+      expect(resolveWorkbeeDataDir({ WORKBEE_DATA_DIR: "~/workbee-data" }, home)).toBe(
+        join(home, "workbee-data"),
+      );
+    });
+  });
+
+  test("config.jsonc 缺檔或損壞時退回 ~/.workbee", async () => {
+    await withTempHome("workbee-dir-broken", async (home) => {
+      expect(resolveWorkbeeDataDir({ SMILEWORK_HOME: home }, home)).toBe(join(home, ".workbee"));
+      await mkdir(home, { recursive: true });
+      await writeFile(join(home, "config.jsonc"), `{"workbeeDataDir": `, "utf8");
+      expect(resolveWorkbeeDataDir({ SMILEWORK_HOME: home }, home)).toBe(join(home, ".workbee"));
+      await writeFile(join(home, "config.jsonc"), `{"workbeeDataDir": 7}\n`, "utf8");
+      expect(resolveWorkbeeDataDir({ SMILEWORK_HOME: home }, home)).toBe(join(home, ".workbee"));
+    });
+  });
+
+  test("config.jsonc 的 workbeeDataDir 不再產生未知鍵警告，工具數不變", async () => {
+    await withTempHome("mcp-surface-config-workbee-dir", async (home, root) => {
+      const repo = await createGitRepo(join(root, "repo"));
+      await mkdir(home, { recursive: true });
+      await writeFile(
+        join(home, "config.jsonc"),
+        `{"workbeeDataDir": "${join(root, "workbee")}"}\n`,
+        "utf8",
+      );
+
+      const config = loadSmileworkConfig({
+        env: { ...process.env, SMILEWORK_HOME: home, SMILEWORK_PROFILE: undefined },
+        projectPath: repo,
+      });
+
+      expect(config.warnings).toEqual([]);
+      expect(config.tools).toHaveLength(12);
+      expect(PROFILE_TOOL_COUNTS).toEqual({ worker: 12, curator: 15, full: 21 });
     });
   });
 });
