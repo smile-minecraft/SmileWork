@@ -1,5 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { expectOk, markWorkDone, withWorkTools } from "./helpers.ts";
+import type { Database } from "bun:sqlite";
+import { expectOk, markWorkDone, withWorkTools, type WorkTestContext } from "./helpers.ts";
+
+/** 直接改資料庫把租約設成指定到期時間，模擬租約逾時。 */
+function setLease(context: WorkTestContext, workId: string, expiresAt: string): void {
+  const db: Database = context.openDb();
+  try {
+    db.query("UPDATE work_items SET lease_expires_at = ? WHERE work_id = ?").run(expiresAt, workId);
+  } finally {
+    db.close();
+  }
+}
 
 describe("work_ready", () => {
   test("只列依賴都 done 的項目，依賴完成後立刻出現", async () => {
@@ -209,6 +220,155 @@ describe("work_ready", () => {
       );
       expect(filtered.data.items.map((item: { id: string }) => item.id)).toEqual([free.id]);
       expect(filtered.summary).toContain("排除 1 筆");
+    });
+  });
+
+  test("expiredLeases 列出過期租約，未過期與無租約的不列入", async () => {
+    await withWorkTools(async (context) => {
+      const expired = expectOk(
+        await context.call("work_create", { title: "過期租約", scopePaths: ["src/work/"] }),
+      ).data.work;
+      expectOk(
+        await context.call("work_update", {
+          id: expired.id,
+          expectedVersion: 1,
+          status: "in_progress",
+          leaseTtlSeconds: 60,
+          workerSessionId: "ses-expired",
+        }),
+      );
+      const live = expectOk(await context.call("work_create", { title: "有效租約" })).data.work;
+      expectOk(
+        await context.call("work_update", {
+          id: live.id,
+          expectedVersion: 1,
+          status: "in_progress",
+          leaseTtlSeconds: 3600,
+        }),
+      );
+      const noLease = expectOk(await context.call("work_create", { title: "無租約" })).data.work;
+      expectOk(
+        await context.call("work_update", {
+          id: noLease.id,
+          expectedVersion: 1,
+          status: "in_progress",
+        }),
+      );
+
+      setLease(context, expired.id, "2000-01-01T00:00:00.000Z");
+
+      const ready = expectOk(await context.call("work_ready", {}));
+      expect(ready.data.expiredLeases).toEqual([
+        {
+          workId: expired.id,
+          title: "過期租約",
+          owner: "build",
+          workerSessionId: "ses-expired",
+          leaseExpiresAt: "2000-01-01T00:00:00.000Z",
+          scopePaths: ["src/work/"],
+        },
+      ]);
+      expect(ready.summary).toContain("租約已過期");
+    });
+  });
+
+  test("disjointBatch 在彼此重疊的候選間只挑排序前面的那一筆", async () => {
+    await withWorkTools(async (context) => {
+      const first = expectOk(
+        await context.call("work_create", { title: "先建立", scopePaths: ["src/work/"] }),
+      ).data.work;
+      const overlapping = expectOk(
+        await context.call("work_create", {
+          title: "後建立但重疊",
+          scopePaths: ["src/work/crud.ts"],
+        }),
+      ).data.work;
+      const disjoint = expectOk(
+        await context.call("work_create", { title: "不重疊", scopePaths: ["tests/work/"] }),
+      ).data.work;
+
+      const ready = expectOk(await context.call("work_ready", { disjointBatch: true }));
+      expect(ready.data.items.map((item: { id: string }) => item.id)).toEqual([
+        first.id,
+        disjoint.id,
+      ]);
+      expect(ready.data.items.map((item: { id: string }) => item.id)).not.toContain(
+        overlapping.id,
+      );
+      expect(ready.data.excludedConflicts).toBe(1);
+      expect(ready.summary).toContain("互不重疊");
+    });
+  });
+
+  test("disjointBatch 排除與未過期進行中工作重疊的候選", async () => {
+    await withWorkTools(async (context) => {
+      const running = expectOk(
+        await context.call("work_create", { title: "進行中", scopePaths: ["src/work/"] }),
+      ).data.work;
+      expectOk(
+        await context.call("work_update", {
+          id: running.id,
+          expectedVersion: 1,
+          status: "in_progress",
+          leaseTtlSeconds: 3600,
+        }),
+      );
+      const conflicting = expectOk(
+        await context.call("work_create", {
+          title: "衝突候選",
+          scopePaths: ["src/work/ready.ts"],
+        }),
+      ).data.work;
+      const free = expectOk(
+        await context.call("work_create", { title: "無衝突", scopePaths: ["src/domain/"] }),
+      ).data.work;
+
+      const ready = expectOk(await context.call("work_ready", { disjointBatch: true }));
+      expect(ready.data.items.map((item: { id: string }) => item.id)).toEqual([free.id]);
+      expect(ready.data.items.map((item: { id: string }) => item.id)).not.toContain(
+        conflicting.id,
+      );
+    });
+  });
+
+  test("disjointBatch 不把租約過期的進行中工作算成佔用", async () => {
+    await withWorkTools(async (context) => {
+      const stale = expectOk(
+        await context.call("work_create", { title: "過期進行中", scopePaths: ["src/work/"] }),
+      ).data.work;
+      expectOk(
+        await context.call("work_update", {
+          id: stale.id,
+          expectedVersion: 1,
+          status: "in_progress",
+          leaseTtlSeconds: 60,
+        }),
+      );
+      setLease(context, stale.id, "2000-01-01T00:00:00.000Z");
+      const candidate = expectOk(
+        await context.call("work_create", { title: "接手候選", scopePaths: ["src/work/crud.ts"] }),
+      ).data.work;
+
+      const ready = expectOk(await context.call("work_ready", { disjointBatch: true }));
+      expect(ready.data.items.map((item: { id: string }) => item.id)).toEqual([candidate.id]);
+      expect(ready.data.expiredLeases.map((entry: { workId: string }) => entry.workId)).toEqual([
+        stale.id,
+      ]);
+    });
+  });
+
+  test("disjointBatch 排除沒有 scopePaths 的候選", async () => {
+    await withWorkTools(async (context) => {
+      const unscoped = expectOk(
+        await context.call("work_create", { title: "未填範圍" }),
+      ).data.work;
+      const scoped = expectOk(
+        await context.call("work_create", { title: "有範圍", scopePaths: ["src/work/"] }),
+      ).data.work;
+
+      const ready = expectOk(await context.call("work_ready", { disjointBatch: true }));
+      expect(ready.data.items.map((item: { id: string }) => item.id)).toEqual([scoped.id]);
+      expect(ready.data.items.map((item: { id: string }) => item.id)).not.toContain(unscoped.id);
     });
   });
 });
