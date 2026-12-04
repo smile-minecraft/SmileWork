@@ -13,15 +13,14 @@ const inputSchema = z.object({
     .describe("排除衝突。"),
   disjointBatch: z
     .boolean()
-    .default(false)
-    .describe("批次互不重疊。"),
+    .default(false),
 });
 
 export const tool = defineTool({
   name: "work_ready",
   title: "列出可開始的工作",
   description:
-    "列出依賴完成的 open 工作；excludeConflicting 排除衝突，disjointBatch 只回互不重疊的一批；expiredLeases 列出過期租約。",
+    "列出依賴完成的 open 工作；excludeConflicting 排除衝突。",
   domain: "work",
   inputSchema,
   handler: (input, context) => {

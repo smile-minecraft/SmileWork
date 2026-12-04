@@ -297,4 +297,30 @@ describe("蜂群租約認領與續期", () => {
       expect(ready.expiredLeases).toHaveLength(0);
     });
   });
+  test("租約參數在領域層驗證：TTL 須為 1–86400 的整數，session 不可空白", async () => {
+    await withWorkTools(async (context) => {
+      const work = expectOk(await context.call("work_create", { title: "租約參數" })).data.work;
+      for (const leaseTtlSeconds of [0, 1.5, 86401]) {
+        const failed = expectFail(
+          await context.call("work_update", {
+            id: work.id,
+            expectedVersion: 1,
+            status: "in_progress",
+            leaseTtlSeconds,
+          }),
+        );
+        expect(failed.code).toBe("VALIDATION_ERROR");
+      }
+      const blank = expectFail(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: 1,
+          status: "in_progress",
+          workerSessionId: "   ",
+        }),
+      );
+      expect(blank.code).toBe("VALIDATION_ERROR");
+      expect(readLeaseRow(context.openDb, work.id).version).toBe(1);
+    });
+  });
 });
