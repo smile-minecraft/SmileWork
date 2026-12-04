@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { cpSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { buildTranscriptIndex } from "../../src/transcripts/indexer.ts";
 import { readTranscriptSession } from "../../src/transcripts/read.ts";
@@ -13,6 +14,14 @@ import {
 } from "./helpers.ts";
 
 const baseTime = Date.parse("2026-11-01T12:00:00.000Z");
+
+/** WorkBee 把 session 寫在 <workbeeDataDir>/transcripts/，測試先複製 fixture 再指定該目錄。 */
+function prepareWorkbeeDataDir(root: string): string {
+  const dataDir = join(root, "workbee-data");
+  mkdirSync(join(dataDir, "transcripts"), { recursive: true });
+  cpSync(fixturePath("workbee"), join(dataDir, "transcripts"), { recursive: true });
+  return dataDir;
+}
 
 describe("Claude Code adapter", () => {
   test("解析 user、assistant 與工具結果，回合從使用者訊息開始", async () => {
@@ -362,6 +371,60 @@ describe("Pi adapter", () => {
       expect(entries[2]?.text).toContain("README.md");
       expect(entries[3]?.tool_name).toBe("read");
       expect(entries[3]?.text).toBe("hello pi");
+    });
+  });
+});
+
+describe("WorkBee adapter", () => {
+  test("解析 transcript JSONL v1 的角色、工具與時間，並保留工單資訊", async () => {
+    await withTranscriptEnv("adapter-workbee", async (context) => {
+      const dataDir = prepareWorkbeeDataDir(context.root);
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: dataDir,
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+
+      const entries = readIndexEntries(context.dbPath, "workbee:wb-session-1");
+      expect(entries.map((entry) => entry.role)).toEqual(["user", "assistant", "tool", "assistant"]);
+      expect(entries.map((entry) => entry.turn)).toEqual([1, 1, 1, 1]);
+      expect(entries.every((entry) => entry.source === "workbee")).toBe(true);
+      expect(entries[0]?.at).toBe("2026-11-05T09:00:00.000Z");
+      expect(entries[2]?.tool_name).toBe("read");
+      expect(entries[2]?.text).toContain("cache key ignores tenant id");
+      expect(entries[0]?.text).toContain("多租戶快取失效");
+      // runId／workId／step 沒有獨立欄位，改用可搜尋的前置標記保留。
+      expect(entries[0]?.text).toContain(
+        "[work=work-alpha-1 run=wb_run_1 step=1]",
+      );
+    });
+  });
+
+  test("畸形行與非 v1 契約只記警告，同一檔案其他訊息仍會索引", async () => {
+    await withTranscriptEnv("adapter-workbee-broken", async (context) => {
+      const dataDir = prepareWorkbeeDataDir(context.root);
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: dataDir,
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+
+      const entries = readIndexEntries(context.dbPath, "workbee:wb-session-2");
+      expect(entries.map((entry) => entry.text)).toContain(
+        "[work=work-beta-1 run=wb_run_2 step=3] 壞行之後仍然繼續索引",
+      );
+      expect(entries).toHaveLength(2);
+      expect(entries.some((entry) => entry.text.includes("v2 契約的內容應該被跳過"))).toBe(false);
+
+      const warnings = readIndexWarnings(context.dbPath);
+      const messages = warnings.map((warning) => warning.message).join("\n");
+      expect(messages).toContain("不是有效的 JSON 行");
+      expect(messages).toContain("WorkBee transcript schemaVersion 不支援：2");
+      expect(report.warnings.some((warning) => warning.source === "workbee")).toBe(true);
     });
   });
 });
