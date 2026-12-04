@@ -1,9 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db/index.ts";
+import type { Actor } from "../../src/domain/actor.ts";
 import { registerProject, resolveProject } from "../../src/project/index.ts";
-import { createWork } from "../../src/work/crud.ts";
+import { createWork, updateWork } from "../../src/work/crud.ts";
 import {
   createRepo,
   parseJson,
@@ -12,11 +22,15 @@ import {
   withCliEnvironment,
 } from "./helpers.ts";
 
-interface HookStatusPayload {
-  hookPath: string;
+interface HookPayloadState {
   installed: boolean;
   managed: boolean;
   foreign: boolean;
+}
+
+interface HookStatusPayload extends HookPayloadState {
+  hookPath: string;
+  prepareCommitMsg: HookPayloadState & { hookPath: string };
 }
 
 interface HookCheckPayload {
@@ -28,10 +42,16 @@ interface HookCheckPayload {
 interface HookInstallPayload {
   hookPath: string;
   status: string;
+  prepareCommitMsg: { hookPath: string; status: string } | null;
+  blockedPaths: string[];
 }
 
 function hookPath(repo: string): string {
   return join(realpathSync(repo), ".git", "hooks", "pre-commit");
+}
+
+function prepareCommitMsgPath(repo: string): string {
+  return join(realpathSync(repo), ".git", "hooks", "prepare-commit-msg");
 }
 
 /** 建立一筆已登記的工作，回傳它的 work ID；hook 檢查的就是這份清單。 */
@@ -68,6 +88,101 @@ function seedRegisteredWork(repo: string, home: string, env: NodeJS.ProcessEnv):
 async function stageFile(repo: string, name: string, content: string): Promise<void> {
   writeFileSync(join(repo, name), content, "utf8");
   await runGit(repo, ["add", name]);
+}
+
+const TEST_ACTOR: Actor = { name: "build", model: "test-model", declared: true };
+
+interface BoundWorkOptions {
+  status: "open" | "in_progress";
+  branchName: string | null;
+}
+
+/** 用真正的 createWork／updateWork 建立並綁定工作；hook 查詢的就是這份資料。 */
+function seedBoundWork(
+  repo: string,
+  home: string,
+  env: NodeJS.ProcessEnv,
+  options: BoundWorkOptions,
+): string {
+  const db = openDatabase({ home });
+  try {
+    const project = resolveProject({ explicitPath: repo, env });
+    registerProject(db, project);
+    const created = createWork(db, project, TEST_ACTOR, {
+      kind: "task",
+      title: "trailer fixture",
+      nonGoals: [],
+      contextRefs: [],
+      scopePaths: [],
+      acceptance: [],
+      dependsOn: [],
+      priority: "normal",
+      risk: "low",
+      labels: [],
+    });
+    if (!created.ok) throw new Error(`建立測試工作失敗：${created.message}`);
+    const work = (created.data as { work: { id: string; version: number } }).work;
+
+    const updated = updateWork(db, project, TEST_ACTOR, {
+      id: work.id,
+      expectedVersion: work.version,
+      status: options.status,
+      branchName: options.branchName,
+    });
+    if (!updated.ok) throw new Error(`綁定測試工作失敗：${updated.message}`);
+    return work.id;
+  } finally {
+    db.close();
+  }
+}
+
+/** 目前 HEAD 的完整 commit message。 */
+async function commitMessage(repo: string): Promise<string> {
+  return runGit(repo, ["log", "-1", "--pretty=%B"]);
+}
+
+function countOccurrences(text: string, needle: string): number {
+  return text.split(needle).length - 1;
+}
+
+/** 失敗也要看得到輸出的 git 呼叫；runGit 遇到非零結束會丟錯。 */
+async function gitWithEnvironment(
+  cwd: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const child = Bun.spawn(["git", ...args], {
+    cwd,
+    env: {
+      ...env,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "SmileWork Test",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "SmileWork Test",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
+
+/** git commit 會把環境變數傳給 hook，所以提交一定要帶測試的 SMILEWORK_HOME。 */
+async function commitWithEnvironment(
+  cwd: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const result = await gitWithEnvironment(cwd, args, env);
+  if (result.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} 失敗（${result.exitCode}）：${result.stderr}`);
+  }
 }
 
 describe("hooks 子命令", () => {
@@ -218,6 +333,287 @@ describe("hooks 子命令", () => {
       const result = await runCli(["hooks", "check", "--staged", "--json"], context.env, repo);
       expect(result.exitCode).toBe(0);
       expect(parseJson<HookCheckPayload>(result.stdout).registered).toBe(0);
+    });
+  }, 30_000);
+});
+
+describe("prepare-commit-msg trailer hook", () => {
+  test("預設不裝 prepare-commit-msg，帶旗標才安裝，status 看得到", async () => {
+    await withCliEnvironment("cli-hooks-prepare-install", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const preparePath = prepareCommitMsgPath(repo);
+
+      const plain = await runCli(["hooks", "install", "--project", repo, "--json"], context.env);
+      expect(plain.exitCode).toBe(0);
+      expect(parseJson<HookInstallPayload>(plain.stdout).prepareCommitMsg).toBeNull();
+      expect(existsSync(preparePath)).toBe(false);
+
+      const plainStatus = await runCli(
+        ["hooks", "status", "--project", repo, "--json"],
+        context.env,
+      );
+      expect(plainStatus.exitCode).toBe(0);
+      const plainPayload = parseJson<HookStatusPayload>(plainStatus.stdout);
+      expect(plainPayload).toMatchObject({ installed: true, managed: true, foreign: false });
+      expect(plainPayload.prepareCommitMsg).toMatchObject({
+        hookPath: preparePath,
+        installed: false,
+        managed: false,
+        foreign: false,
+      });
+
+      const withPrepare = await runCli(
+        ["hooks", "install", "--project", repo, "--prepare-commit-msg", "--json"],
+        context.env,
+      );
+      expect(withPrepare.exitCode).toBe(0);
+      const preparePayload = parseJson<HookInstallPayload>(withPrepare.stdout);
+      expect(preparePayload.status).toBe("unchanged");
+      expect(preparePayload.prepareCommitMsg).toMatchObject({
+        hookPath: preparePath,
+        status: "installed",
+      });
+      expect(preparePayload.blockedPaths).toEqual([]);
+
+      expect(existsSync(preparePath)).toBe(true);
+      const content = readFileSync(preparePath, "utf8");
+      expect(content).toContain("smilework-managed-hook");
+      expect(content).toContain('hooks trailer "$1" "$2"');
+      expect(statSync(preparePath).mode & 0o111).not.toBe(0);
+
+      const status = await runCli(["hooks", "status", "--project", repo, "--json"], context.env);
+      expect(parseJson<HookStatusPayload>(status.stdout).prepareCommitMsg).toMatchObject({
+        installed: true,
+        managed: true,
+        foreign: false,
+      });
+
+      const again = await runCli(
+        ["hooks", "install", "--project", repo, "--prepare-commit-msg", "--json"],
+        context.env,
+      );
+      expect(parseJson<HookInstallPayload>(again.stdout).prepareCommitMsg).toMatchObject({
+        status: "unchanged",
+      });
+    });
+  }, 30_000);
+
+  test("foreign 或 symlink 的 prepare-commit-msg 不被覆蓋，uninstall 也不刪除", async () => {
+    await withCliEnvironment("cli-hooks-prepare-foreign", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const preparePath = prepareCommitMsgPath(repo);
+      const foreign = "#!/bin/sh\necho 我的 prepare-commit-msg\n";
+      writeFileSync(preparePath, foreign, { encoding: "utf8", mode: 0o755 });
+
+      const blocked = await runCli(
+        ["hooks", "install", "--project", repo, "--prepare-commit-msg", "--json"],
+        context.env,
+      );
+      expect(blocked.exitCode).toBe(1);
+      const blockedPayload = parseJson<HookInstallPayload>(blocked.stdout);
+      expect(blockedPayload.status).toBe("blocked");
+      expect(blockedPayload.blockedPaths).toEqual([preparePath]);
+      expect(readFileSync(preparePath, "utf8")).toBe(foreign);
+      // 被擋下時不留下半套安裝。
+      expect(existsSync(hookPath(repo))).toBe(false);
+
+      const target = join(context.root, "foreign-prepare.sh");
+      writeFileSync(target, foreign, "utf8");
+      rmSync(preparePath, { force: true });
+      symlinkSync(target, preparePath);
+      const symlinkBlocked = await runCli(
+        ["hooks", "install", "--project", repo, "--prepare-commit-msg", "--json"],
+        context.env,
+      );
+      expect(symlinkBlocked.exitCode).toBe(1);
+      expect(parseJson<HookInstallPayload>(symlinkBlocked.stdout).blockedPaths).toEqual([
+        preparePath,
+      ]);
+      expect(lstatSync(preparePath).isSymbolicLink()).toBe(true);
+      expect(readFileSync(preparePath, "utf8")).toBe(foreign);
+
+      rmSync(preparePath, { force: true });
+      const installed = await runCli(
+        ["hooks", "install", "--project", repo, "--prepare-commit-msg", "--json"],
+        context.env,
+      );
+      expect(installed.exitCode).toBe(0);
+      writeFileSync(preparePath, foreign, { encoding: "utf8", mode: 0o755 });
+
+      const removed = await runCli(
+        ["hooks", "uninstall", "--project", repo, "--json"],
+        context.env,
+      );
+      expect(removed.exitCode).toBe(0);
+      const removedPayload = parseJson<{
+        status: string;
+        prepareCommitMsg: { status: string };
+      }>(removed.stdout);
+      expect(removedPayload.status).toBe("removed");
+      expect(removedPayload.prepareCommitMsg.status).toBe("foreign");
+      expect(existsSync(hookPath(repo))).toBe(false);
+      expect(readFileSync(preparePath, "utf8")).toBe(foreign);
+    });
+  }, 30_000);
+
+  test("分支綁定進行中工作時 commit 附加 trailer，重跑不重複附加", async () => {
+    await withCliEnvironment("cli-hooks-trailer", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedBoundWork(repo, context.home, env, {
+        status: "in_progress",
+        branchName: "main",
+      });
+      await runCli(["hooks", "install", "--project", repo, "--prepare-commit-msg"], env);
+
+      await stageFile(repo, "feature.txt", "新功能的內容\n");
+      await commitWithEnvironment(repo, ["commit", "-m", "feat: add feature"], env);
+      const committed = await commitMessage(repo);
+      expect(committed).toContain("feat: add feature");
+      expect(committed).toContain(`SmileWork-Id: ${workId}`);
+      expect(countOccurrences(committed, "SmileWork-Id:")).toBe(1);
+
+      // amend 時訊息已含同一個 trailer，不重複附加。
+      await commitWithEnvironment(repo, ["commit", "--amend", "--no-edit"], env);
+      const amended = await commitMessage(repo);
+      expect(amended).toContain(`SmileWork-Id: ${workId}`);
+      expect(countOccurrences(amended, "SmileWork-Id:")).toBe(1);
+
+      // 最後一段已是 trailer 區塊時直接接在後面，不再插入空行。
+      const messageFile = join(context.root, "commit-message.txt");
+      writeFileSync(messageFile, "feat: trailer block\n\nRefs: 42\n", "utf8");
+      await stageFile(repo, "second.txt", "第二個檔案\n");
+      await commitWithEnvironment(repo, ["commit", "-F", messageFile], env);
+      const withBlock = await commitMessage(repo);
+      expect(withBlock).toContain(`Refs: 42\nSmileWork-Id: ${workId}`);
+      expect(countOccurrences(withBlock, "SmileWork-Id:")).toBe(1);
+    });
+  }, 30_000);
+
+  test("未綁定、非進行中、多筆綁定或沒有資料庫時 commit 成功且訊息不變", async () => {
+    await withCliEnvironment("cli-hooks-trailer-skip", async (context) => {
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+
+      const noDatabase = await createRepo(join(context.root, "repo-no-db"));
+      await runCli(["hooks", "install", "--project", noDatabase, "--prepare-commit-msg"], env);
+      await stageFile(noDatabase, "a.txt", "a\n");
+      await commitWithEnvironment(noDatabase, ["commit", "-m", "chore: no database"], env);
+      expect(await commitMessage(noDatabase)).toBe("chore: no database");
+
+      const unbound = await createRepo(join(context.root, "repo-unbound"));
+      seedBoundWork(unbound, context.home, env, { status: "in_progress", branchName: null });
+      await runCli(["hooks", "install", "--project", unbound, "--prepare-commit-msg"], env);
+      await stageFile(unbound, "b.txt", "b\n");
+      await commitWithEnvironment(unbound, ["commit", "-m", "chore: unbound work"], env);
+      expect(await commitMessage(unbound)).toBe("chore: unbound work");
+
+      const notInProgress = await createRepo(join(context.root, "repo-open"));
+      seedBoundWork(notInProgress, context.home, env, { status: "open", branchName: "main" });
+      await runCli(["hooks", "install", "--project", notInProgress, "--prepare-commit-msg"], env);
+      await stageFile(notInProgress, "c.txt", "c\n");
+      await commitWithEnvironment(notInProgress, ["commit", "-m", "chore: open work only"], env);
+      expect(await commitMessage(notInProgress)).toBe("chore: open work only");
+
+      const multiple = await createRepo(join(context.root, "repo-multiple"));
+      seedBoundWork(multiple, context.home, env, { status: "in_progress", branchName: "main" });
+      seedBoundWork(multiple, context.home, env, { status: "in_progress", branchName: "main" });
+      await runCli(["hooks", "install", "--project", multiple, "--prepare-commit-msg"], env);
+      await stageFile(multiple, "d.txt", "d\n");
+      await commitWithEnvironment(multiple, ["commit", "-m", "chore: two bound works"], env);
+      expect(await commitMessage(multiple)).toBe("chore: two bound works");
+    });
+  }, 30_000);
+
+  test("hooks trailer 在缺檔或沒有參數時 exit 0 且不輸出", async () => {
+    await withCliEnvironment("cli-hooks-trailer-safe", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+
+      const missing = await runCli(
+        ["hooks", "trailer", join(context.root, "nope.txt")],
+        context.env,
+        repo,
+      );
+      expect(missing.exitCode).toBe(0);
+      expect(missing.stdout).toBe("");
+      expect(missing.stderr).toBe("");
+
+      const noArgs = await runCli(["hooks", "trailer"], context.env, repo);
+      expect(noArgs.exitCode).toBe(0);
+      expect(noArgs.stdout).toBe("");
+      expect(noArgs.stderr).toBe("");
+
+      const outsideRepo = await runCli(
+        ["hooks", "trailer", join(context.root, "nope.txt"), "message"],
+        context.env,
+        context.root,
+      );
+      expect(outsideRepo.exitCode).toBe(0);
+      expect(outsideRepo.stderr).toBe("");
+    });
+  }, 30_000);
+
+  test("merge／squash 來源與 detached HEAD 不附加 trailer", async () => {
+    await withCliEnvironment("cli-hooks-trailer-source", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      seedBoundWork(repo, context.home, env, { status: "in_progress", branchName: "main" });
+      const messageFile = join(context.root, "message.txt");
+
+      writeFileSync(messageFile, "feat: merge style\n", "utf8");
+      for (const source of ["merge", "squash"]) {
+        const skipped = await runCli(["hooks", "trailer", messageFile, source], env, repo);
+        expect(skipped.exitCode).toBe(0);
+        expect(skipped.stderr).toBe("");
+        expect(readFileSync(messageFile, "utf8")).toBe("feat: merge style\n");
+      }
+
+      const applied = await runCli(["hooks", "trailer", messageFile, "message"], env, repo);
+      expect(applied.exitCode).toBe(0);
+      expect(readFileSync(messageFile, "utf8")).toContain("SmileWork-Id: ");
+
+      writeFileSync(messageFile, "feat: detached\n", "utf8");
+      await runGit(repo, ["checkout", "--detach"]);
+      const detached = await runCli(["hooks", "trailer", messageFile, "message"], env, repo);
+      expect(detached.exitCode).toBe(0);
+      expect(readFileSync(messageFile, "utf8")).toBe("feat: detached\n");
+    });
+  }, 30_000);
+
+  test("同時安裝兩種 hook 時 pre-commit 仍會阻擋含工作 ID 的提交", async () => {
+    await withCliEnvironment("cli-hooks-precommit-kept", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedBoundWork(repo, context.home, env, {
+        status: "in_progress",
+        branchName: "main",
+      });
+      const installed = await runCli(
+        ["hooks", "install", "--project", repo, "--prepare-commit-msg"],
+        env,
+      );
+      expect(installed.exitCode).toBe(0);
+
+      await stageFile(repo, "leak.md", `請參考 ${workId} 的說明\n`);
+      const blocked = await gitWithEnvironment(repo, ["commit", "-m", "chore: leak"], env);
+      expect(blocked.exitCode).not.toBe(0);
+      expect(blocked.stderr).toContain(workId);
+      expect(await commitMessage(repo)).toBe("initial");
     });
   }, 30_000);
 });

@@ -6,20 +6,26 @@ import type { Command } from "../command.ts";
 import { checkStagedWorkIds, type StagedCheckResult } from "../hooks/check.ts";
 import { isMissingPathError, messageOf } from "../hooks/errors.ts";
 import {
-  installPreCommitHook,
-  readHookStatus,
-  uninstallPreCommitHook,
+  installHooks,
+  readHooksStatus,
+  uninstallHooks,
+  type HookInstallResult,
+  type HookStatusResult,
+  type HookUninstallStatus,
 } from "../hooks/install.ts";
+import { applyWorkTrailer } from "../hooks/trailer.ts";
 import type { HookCommand } from "../hooks/template.ts";
 
 const USAGE = [
-  "用法：smilework hooks <install|uninstall|status|check> [參數]",
+  "用法：smilework hooks <install|uninstall|status|check|trailer> [參數]",
   "",
   "子命令：",
-  "  install    安裝 pre-commit 的 ID 檢查；--project <path>、--force 覆蓋既有 hook",
-  "  uninstall  移除本工具建立的 pre-commit；別人的 hook 不會被動到",
-  "  status     顯示 pre-commit 是否已安裝",
+  "  install    安裝 pre-commit 的 ID 檢查；--project <path>、--force 覆蓋既有 hook、",
+  "             --prepare-commit-msg 一併安裝把工作 ID 附加到 commit message 的 hook",
+  "  uninstall  移除本工具建立的 hook；別人的 hook 不會被動到",
+  "  status     顯示 pre-commit 與 prepare-commit-msg 的安裝狀態",
   "  check      檢查暫存變更是否含已登記 ID；--staged、--quiet、--json",
+  "  trailer    依目前分支把進行中工作的 ID 附加到 commit message；給 git hook 呼叫",
   "",
 ].join("\n");
 
@@ -101,7 +107,7 @@ function assertKnownArgs(
 }
 
 const INSTALL_VALUES = new Set(["project"]);
-const INSTALL_FLAGS = new Set(["force", "json"]);
+const INSTALL_FLAGS = new Set(["force", "json", "prepare-commit-msg"]);
 const UNINSTALL_VALUES = new Set(["project"]);
 const UNINSTALL_FLAGS = new Set(["json"]);
 const CHECK_VALUES = new Set(["project"]);
@@ -113,66 +119,131 @@ function printFailure(error: unknown): void {
   console.error(`下一步：${failure.nextAction}`);
 }
 
+function reportHookInstall(label: string, result: HookInstallResult): void {
+  if (result.status === "unchanged") {
+    console.log(`${label} hook 已是最新：${result.hookPath}`);
+  } else if (result.status === "replaced") {
+    console.log(`已覆蓋既有 ${label} hook：${result.hookPath}`);
+  } else {
+    console.log(`已安裝 ${label} hook：${result.hookPath}`);
+  }
+}
+
 function runInstall(args: ParsedArgs): number {
   assertKnownArgs(args, INSTALL_VALUES, INSTALL_FLAGS);
-  const result = installPreCommitHook({
+  const result = installHooks({
     projectPath: projectPath(args),
     force: args.flags.has("force"),
     command: cliInvocation(),
+    prepareCommitMsg: args.flags.has("prepare-commit-msg"),
   });
 
   if (args.flags.has("json")) {
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } else if (result.status === "blocked") {
-    console.error(`既有 pre-commit hook 不是 smilework 建立，未覆蓋：${result.hookPath}`);
+    for (const path of result.blockedPaths) {
+      console.error(`既有 hook 不是 smilework 建立，未覆蓋：${path}`);
+    }
     console.error("下一步：確認既有 hook 的內容後，加上 --force 覆蓋，或先備份並移除它。");
-  } else if (result.status === "unchanged") {
-    console.log(`pre-commit hook 已是最新：${result.hookPath}`);
-  } else if (result.status === "replaced") {
-    console.log(`已覆蓋既有 pre-commit hook：${result.hookPath}`);
   } else {
-    console.log(`已安裝 pre-commit hook：${result.hookPath}`);
+    reportHookInstall("pre-commit", { hookPath: result.hookPath, status: result.status });
+    if (result.prepareCommitMsg !== null) {
+      reportHookInstall("prepare-commit-msg", result.prepareCommitMsg);
+    }
   }
 
   return result.status === "blocked" ? 1 : 0;
 }
 
+function reportHookUninstall(
+  label: string,
+  status: HookUninstallStatus,
+  path: string,
+): void {
+  if (status === "removed") console.log(`已移除 ${label} hook：${path}`);
+  else if (status === "absent") console.log(`沒有安裝 ${label} hook：${path}`);
+  else console.log(`${label} hook 不是 smilework 建立，未移除：${path}`);
+}
+
 function runUninstall(args: ParsedArgs): number {
   assertKnownArgs(args, UNINSTALL_VALUES, UNINSTALL_FLAGS);
-  const result = uninstallPreCommitHook(projectPath(args));
+  const result = uninstallHooks(projectPath(args));
   if (args.flags.has("json")) {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return 0;
   }
 
-  if (result.status === "removed") {
-    console.log(`已移除 pre-commit hook：${result.hookPath}`);
-  } else if (result.status === "absent") {
-    console.log(`沒有安裝 pre-commit hook：${result.hookPath}`);
-  } else {
-    console.log(`pre-commit hook 不是 smilework 建立，未移除：${result.hookPath}`);
-  }
+  reportHookUninstall("pre-commit", result.status, result.hookPath);
+  reportHookUninstall(
+    "prepare-commit-msg",
+    result.prepareCommitMsg.status,
+    result.prepareCommitMsg.hookPath,
+  );
   return 0;
+}
+
+function hookStatusPayload(result: HookStatusResult): {
+  hookPath: string;
+  installed: boolean;
+  managed: boolean;
+  foreign: boolean;
+} {
+  return {
+    hookPath: result.hookPath,
+    installed: result.state === "installed",
+    managed: result.managed,
+    foreign: result.state === "foreign",
+  };
+}
+
+function reportHookStatus(label: string, result: HookStatusResult): void {
+  if (result.state === "installed") console.log(`已安裝 ${label}：${result.hookPath}`);
+  else if (result.state === "foreign") {
+    console.log(`既有 ${label} 不是 smilework 建立：${result.hookPath}`);
+  } else console.log(`未安裝 ${label}：${result.hookPath}`);
 }
 
 function runStatus(args: ParsedArgs): number {
   assertKnownArgs(args, UNINSTALL_VALUES, UNINSTALL_FLAGS);
-  const result = readHookStatus(projectPath(args));
+  const result = readHooksStatus(projectPath(args));
   if (args.flags.has("json")) {
     process.stdout.write(
       `${JSON.stringify({
-        hookPath: result.hookPath,
-        installed: result.state === "installed",
-        managed: result.managed,
-        foreign: result.state === "foreign",
+        ...hookStatusPayload(result),
+        prepareCommitMsg: hookStatusPayload(result.prepareCommitMsg),
       })}\n`,
     );
     return 0;
   }
 
-  if (result.state === "installed") console.log(`已安裝：${result.hookPath}`);
-  else if (result.state === "foreign") console.log(`既有 hook 不是 smilework 建立：${result.hookPath}`);
-  else console.log(`未安裝：${result.hookPath}`);
+  reportHookStatus("pre-commit", result);
+  reportHookStatus("prepare-commit-msg", result.prepareCommitMsg);
+  return 0;
+}
+
+/**
+ * prepare-commit-msg hook 呼叫的入口：任何狀況都靜默結束，永遠不讓提交失敗。
+ * 除錯時設 SMILEWORK_HOOKS_DEBUG=1，會把略過的原因寫到 stderr。
+ */
+function runTrailer(positionals: readonly string[]): number {
+  const [messageFile, source] = positionals;
+  if (messageFile === undefined || messageFile === "") return 0;
+
+  const debug = process.env.SMILEWORK_HOOKS_DEBUG === "1";
+  try {
+    const decision = applyWorkTrailer({
+      projectPath: process.cwd(),
+      messageFile,
+      source: source ?? null,
+      env: process.env,
+    });
+    if (debug) {
+      const detail = decision.workId === null ? "" : `（${decision.workId}）`;
+      console.error(`hooks trailer：${decision.reason}${detail}`);
+    }
+  } catch (error) {
+    if (debug) console.error(`hooks trailer 略過：${messageOf(error)}`);
+  }
   return 0;
 }
 
@@ -216,7 +287,7 @@ function runCheck(args: ParsedArgs): number {
 }
 
 export const command: Command = {
-  description: "管理 git pre-commit 的 ID 檢查",
+  description: "管理 git pre-commit 的 ID 檢查與 prepare-commit-msg trailer",
   run(args: readonly string[]): number {
     const [first] = args;
     if (
@@ -237,6 +308,7 @@ export const command: Command = {
       if (subcommand === "uninstall") return runUninstall(rest);
       if (subcommand === "status") return runStatus(rest);
       if (subcommand === "check") return runCheck(rest);
+      if (subcommand === "trailer") return runTrailer(rest.positionals);
     } catch (error) {
       printFailure(error);
       return 1;
