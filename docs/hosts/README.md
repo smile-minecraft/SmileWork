@@ -120,6 +120,7 @@ bun /Users/you/src/SmileWork/src/cli/index.ts mcp
 - [OpenCode](opencode.md)
 - [Codex](codex.md)
 - [Pi](pi.md)
+- [WorkBee](workbee.md)
 
 整理代理另外用 `SMILEWORK_PROFILE=curator` 啟動一個伺服器項目，設定方式見[整理代理](curator.md)。
 

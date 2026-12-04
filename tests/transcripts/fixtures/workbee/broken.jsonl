@@ -1,0 +1,4 @@
+{"schemaVersion":1,"ts":"2026-11-05T10:00:00.000Z","sessionId":"wb-session-2","runId":"wb_run_2","workId":"work-beta-1","step":1,"role":"user","content":"這段對話會夾帶壞行"}
+{"schemaVersion":1,"ts":"2026-11-05T10:00:01.000Z","sessionId":"wb-session-2",
+{"schemaVersion":2,"ts":"2026-11-05T10:00:02.000Z","sessionId":"wb-session-2","runId":"wb_run_2","workId":"work-beta-1","step":2,"role":"assistant","content":"v2 契約的內容應該被跳過"}
+{"schemaVersion":1,"ts":"2026-11-05T10:00:03.000Z","sessionId":"wb-session-2","runId":"wb_run_2","workId":"work-beta-1","step":3,"role":"assistant","content":"壞行之後仍然繼續索引"}

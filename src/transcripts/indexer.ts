@@ -7,6 +7,11 @@ import { parseClaudeRecord } from "./adapters/claude.ts";
 import { parseCodexRecord } from "./adapters/codex.ts";
 import { parsePiRecord, projectPathFromSlug } from "./adapters/pi.ts";
 import {
+  createWorkbeeState,
+  parseWorkbeeRecord,
+  restoreWorkbeeState,
+} from "./adapters/workbee.ts";
+import {
   countIndexableOpencodeMessages,
   detectOpencodeSchema,
   listOpencodeMessageIds,
@@ -42,7 +47,7 @@ import {
 import type { ParsedEntry, TranscriptSource } from "./types.ts";
 import { asRecord } from "./adapters/shared.ts";
 
-const JSONL_SOURCES = ["claude", "codex", "pi"] as const;
+const JSONL_SOURCES = ["claude", "codex", "pi", "workbee"] as const;
 
 interface AdapterDefinition {
   readonly parseRecord: (record: Record<string, unknown>, state: LineState) => {
@@ -77,6 +82,11 @@ const ADAPTERS: Record<(typeof JSONL_SOURCES)[number], AdapterDefinition> = {
       if (!state.projectPath) state.projectPath = projectPathFromSlug(path);
       return state;
     },
+  },
+  workbee: {
+    parseRecord: parseWorkbeeRecord,
+    createState: (path) => createWorkbeeState(path),
+    restoreState: (path, stored) => restoreWorkbeeState(path, stored),
   },
 };
 
@@ -196,7 +206,14 @@ export function buildTranscriptIndex(options: BuildOptions = {}): BuildReport {
         }
         const paths = transcriptPaths(env);
         const root =
-          source === "claude" ? paths.claudeDir : source === "codex" ? paths.codexDir : paths.piDir;
+          source === "claude"
+            ? paths.claudeDir
+            : source === "codex"
+              ? paths.codexDir
+              : source === "workbee"
+                ? paths.workbeeDir
+                : paths.piDir;
+        // 外接碟未掛載時 workbeeDir 不存在，collectJsonlFiles 會直接跳過。
         collectJsonlFiles(db, source, root, config, files, warnings, errors, touch);
       }
 

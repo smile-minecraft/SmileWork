@@ -1,8 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { buildTranscriptIndex } from "../../src/transcripts/indexer.ts";
 import { acquireBuildLock, isBuildLockActive } from "../../src/transcripts/lock.ts";
+import { readTranscriptSession } from "../../src/transcripts/read.ts";
 import { searchTranscripts } from "../../src/transcripts/search.ts";
 import {
   appendJsonl,
@@ -21,6 +31,24 @@ import {
   writeClaudeJsonl,
   writeCodexJsonl,
 } from "./helpers.ts";
+
+/** WorkBee 把 session 寫在 <workbeeDataDir>/transcripts/，測試先複製 fixture 再指定該目錄。 */
+function prepareWorkbeeDataDir(root: string): string {
+  const dataDir = join(root, "workbee-data");
+  mkdirSync(join(dataDir, "transcripts"), { recursive: true });
+  cpSync(fixturePath("workbee"), join(dataDir, "transcripts"), { recursive: true });
+  return dataDir;
+}
+
+function hashWorkbeeFixtures(root: string): Record<string, string> {
+  const directory = join(root, "workbee-data", "transcripts");
+  const hashes: Record<string, string> = {};
+  for (const name of readdirSync(directory).sort()) {
+    const bytes = readFileSync(join(directory, name));
+    hashes[name] = createHash("sha256").update(bytes).digest("hex");
+  }
+  return hashes;
+}
 
 describe("增量索引", () => {
   test("新增一行只補新資料，不重複索引", async () => {
@@ -489,6 +517,104 @@ describe("OpenCode 增量索引", () => {
       expect(searched.ok).toBe(true);
       if (!searched.ok) return;
       expect((searched.data as { results: unknown[] }).results).toHaveLength(0);
+    });
+  });
+});
+
+describe("WorkBee 來源", () => {
+  test("建索引後可搜尋、以 source 篩選並讀取完整 session", async () => {
+    await withTranscriptEnv("workbee-index", async (context) => {
+      const dataDir = prepareWorkbeeDataDir(context.root);
+      const env = { ...context.env, SMILEWORK_WORKBEE_DATA_DIR: dataDir };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+      expect(countTableRows(context.dbPath, "entries", "workbee")).toBe(6);
+
+      const searched = searchTranscripts(
+        { query: "快取鍵" },
+        { env, dbPath: context.dbPath, autoIndex: false },
+      );
+      expect(searched.ok).toBe(true);
+      if (!searched.ok) return;
+      const hits = (searched.data as { results: { source: string; sessionRef: string }[] })
+        .results;
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits.every((hit) => hit.source === "workbee")).toBe(true);
+      expect(hits.some((hit) => hit.sessionRef === "workbee:wb-session-1")).toBe(true);
+
+      const filtered = searchTranscripts(
+        { query: "快取鍵", source: "workbee" },
+        { env, dbPath: context.dbPath, autoIndex: false },
+      );
+      expect(filtered.ok).toBe(true);
+      if (!filtered.ok) return;
+      expect((filtered.data as { results: unknown[] }).results.length).toBe(hits.length);
+
+      const otherSource = searchTranscripts(
+        { query: "快取鍵", source: "claude" },
+        { env, dbPath: context.dbPath, autoIndex: false },
+      );
+      expect(otherSource.ok).toBe(true);
+      if (!otherSource.ok) return;
+      expect((otherSource.data as { results: unknown[] }).results).toHaveLength(0);
+
+      const read = readTranscriptSession(
+        { sessionRef: "workbee:wb-session-1" },
+        { env, dbPath: context.dbPath },
+      ) as { ok: boolean; data?: { entries: { text: string; toolName?: string }[] } };
+      expect(read.ok).toBe(true);
+      const readEntries = read.data?.entries ?? [];
+      expect(readEntries).toHaveLength(4);
+      expect(readEntries[0]?.text).toContain("多租戶快取失效");
+      expect(readEntries[2]?.toolName).toBe("read");
+      expect(readEntries[3]?.text).toContain("補上回歸測試");
+    });
+  });
+
+  test("外接碟未掛載時安靜跳過，不建目錄也不影響其他來源", async () => {
+    await withTranscriptEnv("workbee-unmounted", async (context) => {
+      const unmounted = join(context.root, "Volumes", "WorkBee");
+      const env = {
+        ...context.env,
+        SMILEWORK_CLAUDE_PROJECTS_DIR: fixturePath("claude"),
+        SMILEWORK_WORKBEE_DATA_DIR: unmounted,
+      };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.skipped).toBe(false);
+      expect(report.errors).toEqual([]);
+      expect(report.warnings.some((warning) => warning.source === "workbee")).toBe(false);
+      expect(countTableRows(context.dbPath, "entries", "workbee")).toBe(0);
+      expect(countTableRows(context.dbPath, "entries", "claude")).toBeGreaterThan(0);
+      expect(existsSync(unmounted)).toBe(false);
+
+      const searched = searchTranscripts(
+        { query: "結案條件" },
+        { env, dbPath: context.dbPath, autoIndex: false },
+      );
+      expect(searched.ok).toBe(true);
+      if (!searched.ok) return;
+      expect((searched.data as { results: unknown[] }).results.length).toBeGreaterThan(0);
+    });
+  });
+
+  test("索引過程對 WorkBee 目錄全程唯讀", async () => {
+    await withTranscriptEnv("workbee-readonly", async (context) => {
+      const dataDir = prepareWorkbeeDataDir(context.root);
+      const env = { ...context.env, SMILEWORK_WORKBEE_DATA_DIR: dataDir };
+      const before = hashWorkbeeFixtures(context.root);
+      const beforeMtimes = readdirSync(join(dataDir, "transcripts")).sort().map((name) =>
+        statSync(join(dataDir, "transcripts", name)).mtimeMs,
+      );
+
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+
+      expect(hashWorkbeeFixtures(context.root)).toEqual(before);
+      const afterMtimes = readdirSync(join(dataDir, "transcripts")).sort().map((name) =>
+        statSync(join(dataDir, "transcripts", name)).mtimeMs,
+      );
+      expect(afterMtimes).toEqual(beforeMtimes);
+      expect(countTableRows(context.dbPath, "entries", "workbee")).toBe(6);
     });
   });
 });

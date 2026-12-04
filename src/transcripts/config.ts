@@ -1,5 +1,6 @@
 import { delimiter, join, resolve, sep } from "node:path";
-import { expandHome } from "../shared/paths.ts";
+import { homedir } from "node:os";
+import { expandHome, resolveWorkbeeDataDir } from "../shared/paths.ts";
 import { TRANSCRIPT_SOURCES, type TranscriptSource } from "./types.ts";
 
 export interface TranscriptConfig {
@@ -16,6 +17,8 @@ export interface TranscriptPaths {
   readonly codexDir: string;
   readonly opencodeDb: string;
   readonly piDir: string;
+  /** WorkBee 把 session 寫在 `<workbeeDataDir>/transcripts/`，可能在外接硬碟上。 */
+  readonly workbeeDir: string;
 }
 
 const DEFAULT_MAX_ENTRY_CHARS = 20_000;
@@ -75,7 +78,7 @@ export function readTranscriptConfig(env: NodeJS.ProcessEnv = process.env): Tran
   };
 }
 
-/** 解析三個來源的預設位置；環境變數可覆寫，測試與非標準安裝都靠這個。 */
+/** 解析各來源的預設位置；環境變數可覆寫，測試與非標準安裝都靠這個。 */
 export function transcriptPaths(env: NodeJS.ProcessEnv = process.env): TranscriptPaths {
   const home = env.HOME ?? "";
   const dataHome = env.XDG_DATA_HOME?.trim()
@@ -95,6 +98,7 @@ export function transcriptPaths(env: NodeJS.ProcessEnv = process.env): Transcrip
     piDir: env.SMILEWORK_PI_SESSIONS_DIR
       ? expandHome(env.SMILEWORK_PI_SESSIONS_DIR, home)
       : join(home, ".pi", "agent", "sessions"),
+    workbeeDir: join(resolveWorkbeeDataDir(env, home || homedir()), "transcripts"),
   };
 }
 

@@ -1,0 +1,4 @@
+{"schemaVersion":1,"ts":"2026-11-05T09:00:00.000Z","sessionId":"wb-session-1","runId":"wb_run_1","workId":"work-alpha-1","step":1,"role":"user","content":"請把多租戶快取失效的問題修掉"}
+{"schemaVersion":1,"ts":"2026-11-05T09:00:02.000Z","sessionId":"wb-session-1","runId":"wb_run_1","workId":"work-alpha-1","step":2,"role":"assistant","content":"先讀 queue.ts 確認快取鍵怎麼組。"}
+{"schemaVersion":1,"ts":"2026-11-05T09:00:03.000Z","sessionId":"wb-session-1","runId":"wb_run_1","workId":"work-alpha-1","step":3,"role":"tool","toolName":"read","content":"src/queue.ts: cache key ignores tenant id"}
+{"schemaVersion":1,"ts":"2026-11-05T09:00:05.000Z","sessionId":"wb-session-1","runId":"wb_run_1","workId":"work-alpha-1","step":4,"role":"assistant","content":"已把 tenant id 加進快取鍵，補上回歸測試。"}
