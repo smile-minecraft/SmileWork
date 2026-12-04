@@ -19,6 +19,7 @@ const subcommands = [
   "hooks",
   "usage",
   "project",
+  "telemetry",
 ] as const;
 
 const helpCommands = new Set([
@@ -31,6 +32,7 @@ const helpCommands = new Set([
   "hooks",
   "usage",
   "project",
+  "telemetry",
 ]);
 
 interface DoctorPayload {
