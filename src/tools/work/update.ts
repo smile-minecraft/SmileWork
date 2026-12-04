@@ -54,8 +54,8 @@ const inputSchema = z.object({
   refreshBaseCommit: z.boolean().optional().describe("前進到上游 merge-base。"),
   evidence: z.array(evidenceSchema).max(50).optional(),
   takeover: z.boolean().optional().describe("接手他人工作"),
-  leaseTtlSeconds: z.number().int().min(1).max(86400).optional().describe("租約秒數"),
-  workerSessionId: z.string().trim().min(1).max(200).optional().describe("子會話"),
+  leaseTtlSeconds: z.number().optional(),
+  workerSessionId: z.string().max(200).optional(),
   idempotencyKey: z.string().min(1).max(200).optional(),
 }).strict();
 
