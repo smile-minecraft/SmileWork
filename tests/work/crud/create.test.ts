@@ -52,12 +52,14 @@ describe("work_create 與 work_get", () => {
           "acceptanceResults",
           "baseCommit",
           "branchName",
+          "completedCommit",
           "contextRefs",
           "createdAt",
           "dependsOn",
           "id",
           "kind",
           "labels",
+          "leaseExpiresAt",
           "maxVerifyAttempts",
           "nonGoals",
           "objective",
@@ -76,6 +78,7 @@ describe("work_create 與 work_get", () => {
           "version",
           "worktreePath",
           "workType",
+          "workerSessionId",
         ].sort(),
       );
 

@@ -11,13 +11,17 @@ const inputSchema = z.object({
     .boolean()
     .default(false)
     .describe("排除衝突。"),
+  disjointBatch: z
+    .boolean()
+    .default(false)
+    .describe("批次互不重疊。"),
 });
 
 export const tool = defineTool({
   name: "work_ready",
   title: "列出可開始的工作",
   description:
-    "列出依賴完成的 open 工作；excludeConflicting 排除衝突。",
+    "列出依賴完成的 open 工作；excludeConflicting 排除衝突，disjointBatch 只回互不重疊的一批；expiredLeases 列出過期租約。",
   domain: "work",
   inputSchema,
   handler: (input, context) => {
@@ -25,11 +29,21 @@ export const tool = defineTool({
     const project = requireWorkProject(context);
     const result = listReadyWorks(context.db(), project.projectId, parsed);
     const conflicting = result.items.filter((item) => item.scopeConflicts.length > 0).length;
-    const summary = parsed.excludeConflicting
-      ? `目前有 ${result.items.length} 筆可開始的工作（已排除 ${result.excludedConflicts} 筆與進行中工作範圍衝突的項目）。`
-      : conflicting > 0
-        ? `目前有 ${result.items.length} 筆可開始的工作，其中 ${conflicting} 筆與進行中工作範圍衝突。`
-        : `目前有 ${result.items.length} 筆可開始的工作。`;
-    return ok(summary, { items: result.items, excludedConflicts: result.excludedConflicts });
+    const expiredNote =
+      result.expiredLeases.length > 0
+        ? `另有 ${result.expiredLeases.length} 筆進行中工作的租約已過期，可帶 takeover 接手。`
+        : "";
+    const base = parsed.disjointBatch
+      ? `目前有 ${result.items.length} 筆可批次派遣且互不重疊的工作。`
+      : parsed.excludeConflicting
+        ? `目前有 ${result.items.length} 筆可開始的工作（已排除 ${result.excludedConflicts} 筆與進行中工作範圍衝突的項目）。`
+        : conflicting > 0
+          ? `目前有 ${result.items.length} 筆可開始的工作，其中 ${conflicting} 筆與進行中工作範圍衝突。`
+          : `目前有 ${result.items.length} 筆可開始的工作。`;
+    return ok(`${base}${expiredNote}`, {
+      items: result.items,
+      excludedConflicts: result.excludedConflicts,
+      expiredLeases: result.expiredLeases,
+    });
   },
 });
