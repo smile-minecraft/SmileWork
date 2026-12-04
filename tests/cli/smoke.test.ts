@@ -111,6 +111,7 @@ describe("CLI 冒煙測試", () => {
         "actor",
         "技能連結",
         "對話索引",
+        "WorkBee 資料目錄",
       ]);
       expect(payload.checks.some((check) => check.status === "warn")).toBe(true);
       expect(payload.ok).toBe(result.exitCode === 0);

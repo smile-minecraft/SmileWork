@@ -15,6 +15,7 @@ const REQUIRED_TABLES = [
   "metadata",
   "project_worktrees",
   "projects",
+  "run_telemetry",
   "schema_migrations",
   "signals",
   "usage_events",
@@ -30,12 +31,16 @@ const REQUIRED_INDEXES = [
   "idx_knowledge_entries_status",
   "idx_knowledge_versions_sha",
   "idx_project_worktrees_path",
+  "idx_run_telemetry_prefix",
+  "idx_run_telemetry_slice",
+  "idx_run_telemetry_work",
   "idx_projects_common_dir",
   "idx_signals_code",
   "idx_signals_kind",
   "idx_signals_status",
   "idx_usage_events_knowledge",
   "idx_work_dependencies_dep",
+  "idx_work_items_lease",
   "idx_work_items_plan",
   "idx_work_items_project_status",
 ] as const;
@@ -69,7 +74,7 @@ describe("資料庫與 migration", () => {
           .query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version")
           .all()
           .map((row) => row.version);
-        expect(migrations).toEqual([1, 2, 3, 4, 5]);
+        expect(migrations).toEqual([1, 2, 3, 4, 5, 6]);
       } finally {
         db.close();
       }
@@ -130,6 +135,124 @@ describe("資料庫與 migration", () => {
     });
   });
 
+  test("0006 可套用在既有資料庫，租約欄位為 NULL 且 telemetry 有約束", async () => {
+    await withTempDir("migrate-swarm-leases", async (dir) => {
+      const migrations = join(dir, "migrations");
+      mkdirSync(migrations);
+      const source = migrationsDirectory({});
+      const earlier = [
+        "0001_initial.sql",
+        "0002_work_base_commit.sql",
+        "0003_knowledge_scope_paths.sql",
+        "0004_work_gates_and_loop_guard.sql",
+        "0005_work_worktree_binding.sql",
+      ];
+      for (const name of earlier) {
+        writeFileSync(join(migrations, name), readFileSync(join(source, name), "utf8"), "utf8");
+      }
+      const dbPath = join(dir, "db.sqlite");
+      const first = new Database(dbPath);
+      migrate(first, migrations);
+      const now = new Date().toISOString();
+      first
+        .query(
+          `INSERT INTO projects (project_id, common_dir, root_path, created_at, updated_at, last_seen_at)
+           VALUES ('legacy-project', '/tmp/legacy/.git', '/tmp/legacy', ?, ?, ?)`,
+        )
+        .run(now, now, now);
+      first
+        .query(
+          `INSERT INTO work_items (
+             work_id, project_id, kind, title, status, owner, priority,
+             created_at, updated_at, created_by, updated_by
+           ) VALUES ('legacy-work', 'legacy-project', 'task', '舊工作', 'open', 'build', 'normal', ?, ?, 'build', 'build')`,
+        )
+        .run(now, now);
+      first.close();
+
+      writeFileSync(
+        join(migrations, "0006_swarm_leases_and_telemetry.sql"),
+        readFileSync(join(source, "0006_swarm_leases_and_telemetry.sql"), "utf8"),
+        "utf8",
+      );
+      const second = new Database(dbPath);
+      try {
+        expect(migrate(second, migrations)).toBe(1);
+        const row = second
+          .query<
+            {
+              worker_session_id: string | null;
+              lease_expires_at: string | null;
+              completed_commit: string | null;
+            },
+            []
+          >(
+            "SELECT worker_session_id, lease_expires_at, completed_commit FROM work_items WHERE work_id = 'legacy-work'",
+          )
+          .get();
+        expect(row).toEqual({
+          worker_session_id: null,
+          lease_expires_at: null,
+          completed_commit: null,
+        });
+
+        const telemetry = second
+          .query<{ name: string }, []>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'run_telemetry'",
+          )
+          .get();
+        expect(telemetry?.name).toBe("run_telemetry");
+
+        const insert = (overrides: Record<string, unknown>): void => {
+          const values = {
+            run_id: `run-${Math.random()}`,
+            session_id: "session-1",
+            harness: "opencode",
+            model: "test-model",
+            started_at: now,
+            ended_at: now,
+            duration_ms: 10,
+            stop_reason: "completed",
+            ingested_at: now,
+            ...overrides,
+          };
+          second
+            .query(
+              `INSERT INTO run_telemetry (
+                 run_id, session_id, harness, model, started_at, ended_at, duration_ms, stop_reason, ingested_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              values.run_id as string,
+              values.session_id as string,
+              values.harness as string,
+              values.model as string,
+              values.started_at as string,
+              values.ended_at as string,
+              values.duration_ms as number,
+              values.stop_reason as string,
+              values.ingested_at as string,
+            );
+        };
+
+        expect(() => insert({})).not.toThrow();
+        expect(() => insert({ stop_reason: "melted" })).toThrow();
+        expect(() =>
+          second
+            .query(
+              `INSERT INTO run_telemetry (
+                 run_id, session_id, harness, model, started_at, ended_at, duration_ms, stop_reason,
+                 input_tokens, ingested_at
+               ) VALUES ('negative', 'session-1', 'opencode', 'test-model', ?, ?, 10, 'completed', -1, ?)`,
+            )
+            .run(now, now, now),
+        ).toThrow();
+      } finally {
+        second.close();
+      }
+    });
+  });
+
   test("連線啟用 WAL、busy_timeout 與 foreign_keys", async () => {
     await withTempHome("pragmas", async (home) => {
       const db = openDatabase({ home });
@@ -155,7 +278,7 @@ describe("資料庫與 migration", () => {
         const count = second
           .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM schema_migrations")
           .get();
-        expect(count?.count).toBe(5);
+        expect(count?.count).toBe(6);
       } finally {
         second.close();
       }

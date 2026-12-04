@@ -33,7 +33,7 @@ export const PROFILE_TOOLS: Readonly<Record<ProfileName, readonly string[]>> = {
 /** 專案層設定只允許這些欄位；profile 與資料庫路徑都屬於使用者層。 */
 export const PROJECT_CONFIG_KEYS = ["disabledTools"] as const;
 
-const GLOBAL_CONFIG_KEYS = ["profile", "disabledTools"] as const;
+const GLOBAL_CONFIG_KEYS = ["profile", "disabledTools", "workbeeDataDir"] as const;
 
 function assertProfileShape(): void {
   const known = new Set(TOOL_NAMES);

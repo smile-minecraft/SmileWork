@@ -13,7 +13,7 @@ import type {
   SkillHealth,
   TranscriptHealth,
 } from "../../status/index.ts";
-import { smileworkHome } from "../../shared/paths.ts";
+import { resolveWorkbeeDataDir, smileworkHome } from "../../shared/paths.ts";
 
 const USAGE = [
   "用法：smilework doctor [--json]",
@@ -30,6 +30,8 @@ export interface DoctorCheck {
   status: DoctorCheckStatus;
   detail: string;
   nextAction: string | null;
+  /** 非致命警告：只提醒，不影響 exitCode。 */
+  advisory?: boolean;
 }
 
 export interface DoctorResult {
@@ -50,6 +52,11 @@ function okCheck(name: string, detail: string): DoctorCheck {
 
 function warnCheck(name: string, detail: string, nextAction: string): DoctorCheck {
   return { name, status: "warn", detail, nextAction };
+}
+
+/** 非致命警告：外接硬碟未掛載等可預期情境，不讓 doctor 以 1 結束。 */
+function advisoryWarnCheck(name: string, detail: string, nextAction: string): DoctorCheck {
+  return { name, status: "warn", detail, nextAction, advisory: true };
 }
 
 function isMissingPathError(error: unknown): boolean {
@@ -233,6 +240,35 @@ function transcriptsCheck(transcripts: TranscriptHealth): DoctorCheck {
   );
 }
 
+function workbeeDataDirCheck(env: NodeJS.ProcessEnv): DoctorCheck {
+  const dir = resolveWorkbeeDataDir(env);
+  let info;
+  try {
+    info = statSync(dir);
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      return advisoryWarnCheck(
+        "WorkBee 資料目錄",
+        `尚未建立：${dir}`,
+        "掛載外接硬碟，或設定 SMILEWORK_WORKBEE_DATA_DIR 指向可用的資料夾。",
+      );
+    }
+    return advisoryWarnCheck(
+      "WorkBee 資料目錄",
+      `無法檢查：${dir}`,
+      "確認路徑與權限，或設定 SMILEWORK_WORKBEE_DATA_DIR。",
+    );
+  }
+  if (!info.isDirectory()) {
+    return advisoryWarnCheck(
+      "WorkBee 資料目錄",
+      `不是資料夾：${dir}`,
+      "設定 SMILEWORK_WORKBEE_DATA_DIR 指向資料夾。",
+    );
+  }
+  return okCheck("WorkBee 資料目錄", dir);
+}
+
 /** 收集所有檢查；任一子系統缺失都只形成警告，不讓 doctor 拋出例外。 */
 export function runDoctor(options: DoctorOptions = {}): DoctorResult {
   const env = options.env ?? process.env;
@@ -247,9 +283,14 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
     actorCheck(report.actor),
     skillsCheck(report.skills),
     transcriptsCheck(report.transcripts),
+    workbeeDataDirCheck(env),
   ];
 
-  const exitCode = checks.some((check) => check.status === "warn") ? 1 : 0;
+  const exitCode = checks.some(
+    (check) => check.status === "warn" && check.advisory !== true,
+  )
+    ? 1
+    : 0;
   return { ok: exitCode === 0, checks, report, exitCode };
 }
 

@@ -11,6 +11,7 @@ interface DoctorCheck {
   status: "ok" | "warn";
   detail: string;
   nextAction: string | null;
+  advisory?: boolean;
 }
 
 interface DoctorPayload {
@@ -43,6 +44,7 @@ describe("doctor 子命令", () => {
       healthyDatabase(context.home);
       createTranscriptIndex(context.home);
       await createUserSkill(context.userHome, "alpha");
+      await mkdir(join(context.userHome, ".workbee"), { recursive: true });
       const env = {
         ...context.env,
         SMILEWORK_ACTOR: "build",
@@ -62,6 +64,7 @@ describe("doctor 子命令", () => {
       expect(findCheck(payload, "actor")?.status).toBe("ok");
       expect(findCheck(payload, "技能連結")?.status).toBe("ok");
       expect(findCheck(payload, "對話索引")?.status).toBe("ok");
+      expect(findCheck(payload, "WorkBee 資料目錄")).toMatchObject({ status: "ok" });
     });
   }, 30_000);
 
@@ -279,6 +282,87 @@ describe("doctor 子命令", () => {
       expect(configCheck).toMatchObject({ status: "warn" });
       expect(configCheck?.detail).toContain("bogus");
       expect(configCheck?.nextAction).toContain("SMILEWORK_PROFILE");
+    });
+  }, 30_000);
+
+  test("WorkBee 資料目錄不存在時只回非致命警告，exitCode 仍為 0 且不建立目錄", async () => {
+    await withCliEnvironment("cli-doctor-workbee-missing", async (context) => {
+      const repo = await createGitRepo(join(context.root, "repo"));
+      healthyDatabase(context.home);
+      createTranscriptIndex(context.home);
+      await createUserSkill(context.userHome, "alpha");
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+        SMILEWORK_WORKBEE_DATA_DIR: join(context.root, "unmounted", "workbee"),
+      };
+
+      const result = await runCli(["doctor", "--json"], env, repo);
+
+      expect(result.exitCode).toBe(0);
+      const payload = parseJson<DoctorPayload>(result.stdout);
+      expect(payload.exitCode).toBe(0);
+      expect(findCheck(payload, "WorkBee 資料目錄")).toMatchObject({
+        status: "warn",
+        advisory: true,
+      });
+      expect(findCheck(payload, "WorkBee 資料目錄")?.nextAction).toContain(
+        "SMILEWORK_WORKBEE_DATA_DIR",
+      );
+      expect(existsSync(join(context.root, "unmounted", "workbee"))).toBe(false);
+    });
+  }, 30_000);
+
+  test("WorkBee 資料目錄存在時通過檢查", async () => {
+    await withCliEnvironment("cli-doctor-workbee-present", async (context) => {
+      const repo = await createGitRepo(join(context.root, "repo"));
+      healthyDatabase(context.home);
+      createTranscriptIndex(context.home);
+      await createUserSkill(context.userHome, "alpha");
+      const workbeeDir = join(context.root, "workbee");
+      await mkdir(workbeeDir, { recursive: true });
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+        SMILEWORK_WORKBEE_DATA_DIR: workbeeDir,
+      };
+
+      const result = await runCli(["doctor", "--json"], env, repo);
+
+      expect(result.exitCode).toBe(0);
+      const payload = parseJson<DoctorPayload>(result.stdout);
+      expect(findCheck(payload, "WorkBee 資料目錄")).toMatchObject({ status: "ok" });
+      expect(findCheck(payload, "WorkBee 資料目錄")?.detail).toContain(workbeeDir);
+    });
+  }, 30_000);
+
+  test("非 WorkBee 的警告仍讓 exitCode 為 1", async () => {
+    await withCliEnvironment("cli-doctor-workbee-not-advisory", async (context) => {
+      const plain = join(context.root, "plain");
+      await mkdir(plain, { recursive: true });
+      healthyDatabase(context.home);
+      createTranscriptIndex(context.home);
+      await createUserSkill(context.userHome, "alpha");
+      const workbeeDir = join(context.root, "workbee");
+      await mkdir(workbeeDir, { recursive: true });
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+        SMILEWORK_WORKBEE_DATA_DIR: workbeeDir,
+        SMILEWORK_PROJECT: join(context.root, "missing-project"),
+      };
+
+      const result = await runCli(["doctor", "--json"], env, plain);
+
+      expect(result.exitCode).toBe(1);
+      const payload = parseJson<DoctorPayload>(result.stdout);
+      expect(payload.ok).toBe(false);
+      expect(findCheck(payload, "WorkBee 資料目錄")).toMatchObject({ status: "ok" });
+      expect(findCheck(payload, "專案")).toMatchObject({ status: "warn" });
+      expect(findCheck(payload, "專案")?.advisory).toBeUndefined();
     });
   }, 30_000);
 });
