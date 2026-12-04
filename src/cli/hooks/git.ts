@@ -21,6 +21,7 @@ export interface HookLocation {
   rootPath: string;
   /** hooks 目錄；worktree 與 main repo 共用。 */
   hooksDir: string;
+  /** 預設的 pre-commit 位置，沿用舊有欄位。 */
   hookPath: string;
 }
 
@@ -66,4 +67,20 @@ export function resolveHookLocation(projectPath: string): HookLocation {
   }
 
   return { rootPath, hooksDir, hookPath: resolve(hooksDir, "pre-commit") };
+}
+
+/** 指定名稱的 hook 檔案絕對路徑。 */
+export function resolveHookPath(projectPath: string, name: string): string {
+  return resolve(resolveHookLocation(projectPath).hooksDir, name);
+}
+
+/** 目前分支名稱；detached HEAD 或不是 git repo 時回 null。 */
+export function currentBranch(projectPath: string): string | null {
+  try {
+    const branch = gitOutput(projectPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (branch === "" || branch === "HEAD") return null;
+    return branch;
+  } catch {
+    return null;
+  }
 }
