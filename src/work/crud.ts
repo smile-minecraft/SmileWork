@@ -105,6 +105,12 @@ export interface WorkView {
   worktreePath: string | null;
   /** 工作所在的 git 分支；未綁定為 null。 */
   branchName: string | null;
+  /** 認領租約所屬的子會話；未綁定租約為 null。 */
+  workerSessionId: string | null;
+  /** 認領租約到期時間（ISO 字串）；未綁定租約為 null。 */
+  leaseExpiresAt: string | null;
+  /** 結案時記錄的 commit；未結案為 null。 */
+  completedCommit: string | null;
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -160,6 +166,9 @@ interface WorkRow {
   base_commit: string | null;
   worktree_path: string | null;
   branch_name: string | null;
+  worker_session_id: string | null;
+  lease_expires_at: string | null;
+  completed_commit: string | null;
   version: number;
   created_at: string;
   updated_at: string;
@@ -267,6 +276,9 @@ function toWorkView(row: WorkRow, dependsOn: string[], labels: string[]): WorkVi
     baseCommit: row.base_commit,
     worktreePath: row.worktree_path,
     branchName: row.branch_name,
+    workerSessionId: row.worker_session_id,
+    leaseExpiresAt: row.lease_expires_at,
+    completedCommit: row.completed_commit,
     version: row.version,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -927,6 +939,35 @@ function normalizeMaxVerifyAttempts(value: number | null | undefined): number | 
   return value;
 }
 
+/** 租約長度上限一天，避免誤填造成長期孤兒鎖死。 */
+export const MAX_LEASE_TTL_SECONDS = 86400;
+
+function normalizeLeaseTtlSeconds(value: number | undefined): number | null {
+  if (value === undefined) return null;
+  if (!Number.isInteger(value) || value < 1 || value > MAX_LEASE_TTL_SECONDS) {
+    throw validationError(`leaseTtlSeconds 必須是 1–${MAX_LEASE_TTL_SECONDS} 的整數。`, {
+      field: "leaseTtlSeconds",
+      value,
+    });
+  }
+  return value;
+}
+
+function normalizeWorkerSessionId(value: string | undefined): string | null {
+  if (value === undefined) return null;
+  const sessionId = value.trim();
+  if (sessionId.length === 0) {
+    throw validationError("workerSessionId 不能是空白字串。", { field: "workerSessionId" });
+  }
+  return sessionId;
+}
+
+/** 租約到期時間一律以 ISO 字串比較；NULL 代表沒有租約，不算過期。 */
+export function leaseExpired(leaseExpiresAt: string | null, now: string): boolean {
+  if (leaseExpiresAt === null) return false;
+  return leaseExpiresAt < now;
+}
+
 export function createWork(
   db: Database,
   project: ProjectContext,
@@ -1187,6 +1228,10 @@ export interface UpdateWorkInput {
   branchName?: string | null;
   /** 接手別人已認領（in_progress）的工作；不帶時只有 owner 或附 handoff 才能更新。 */
   takeover?: boolean;
+  /** 認領或續期的租約秒數（1–86400）；寫入 lease_expires_at = now + 秒數。 */
+  leaseTtlSeconds?: number;
+  /** 租約所屬的子會話識別；帶了就一併寫入 worker_session_id。 */
+  workerSessionId?: string;
   idempotencyKey?: string;
 }
 
@@ -1507,6 +1552,10 @@ export function updateWork(
           entry.kind === "ruling" ? [entry.ruling] : [],
         );
 
+        const leaseTtlSeconds = normalizeLeaseTtlSeconds(input.leaseTtlSeconds);
+        const workerSessionId = normalizeWorkerSessionId(input.workerSessionId);
+        const requestTime = nowIso();
+
         const declaredActor = actor.name !== "unknown";
         if (
           current.status === "in_progress" &&
@@ -1518,6 +1567,15 @@ export function updateWork(
         ) {
           throw workAlreadyClaimed(current);
         }
+        // 過期租約被 takeover 接手時留下稽核事件；租約未過期或沒有租約時不記錄。
+        const expiredLease =
+          current.status === "in_progress" &&
+          input.takeover === true &&
+          declaredActor &&
+          current.owner !== actor.name &&
+          leaseExpired(current.leaseExpiresAt, requestTime)
+            ? { previousOwner: current.owner, leaseExpiresAt: current.leaseExpiresAt }
+            : null;
 
         let status = current.status;
         let resolution = current.resolution;
@@ -1631,6 +1689,28 @@ export function updateWork(
           input.branchName === undefined
             ? current.branchName
             : normalizeOptionalText(input.branchName);
+
+        // 租約屬於「這一輪進行中的這位 owner」。新一輪認領（轉入 in_progress）或換手時從頭設定，
+        // 沒帶 TTL／session 就清空，避免沿用前任或上一輪的過期租約；同一位 owner 帶 TTL 則是續期。
+        // 離開 in_progress 不清除租約欄位；所有租約查詢都以 status = 'in_progress' 過濾。
+        const leaseRoundStarts =
+          status === "in_progress" &&
+          (current.status !== "in_progress" || owner !== current.owner);
+        const renewingLease =
+          !leaseRoundStarts &&
+          status === "in_progress" &&
+          owner === actor.name &&
+          leaseTtlSeconds !== null;
+        const freshLease =
+          leaseTtlSeconds === null
+            ? null
+            : new Date(Date.parse(requestTime) + leaseTtlSeconds * 1000).toISOString();
+        const leaseExpiresAt =
+          leaseRoundStarts || renewingLease ? freshLease : current.leaseExpiresAt;
+        const leaseWritten = leaseExpiresAt !== current.leaseExpiresAt;
+        const effectiveWorkerSessionId = leaseRoundStarts
+          ? workerSessionId
+          : (workerSessionId ?? current.workerSessionId);
 
         let parentId = current.parentId;
         if (input.parentId !== undefined) {
@@ -1746,6 +1826,10 @@ export function updateWork(
         if (input.maxVerifyAttempts !== undefined) changedFields.push("maxVerifyAttempts");
         if (input.worktreePath !== undefined) changedFields.push("worktreePath");
         if (input.branchName !== undefined) changedFields.push("branchName");
+        if (leaseWritten) changedFields.push("leaseExpiresAt");
+        if (effectiveWorkerSessionId !== current.workerSessionId) {
+          changedFields.push("workerSessionId");
+        }
         if (baseRefresh?.changed === true) changedFields.push("baseCommit");
         if (continuityItems.length > 0) changedFields.push("continuity");
 
@@ -1772,6 +1856,8 @@ export function updateWork(
             max_verify_attempts: maxVerifyAttempts,
             worktree_path: worktreePath,
             branch_name: branchName,
+            worker_session_id: effectiveWorkerSessionId,
+            lease_expires_at: leaseExpiresAt,
             plan_id: parentId,
             base_commit: effectiveBaseCommit,
             updated_by: actor.name,
@@ -1787,6 +1873,23 @@ export function updateWork(
         }
 
         writeLabels(db, input.id, labels, now);
+
+        if (expiredLease !== null) {
+          appendEvent(db, {
+            projectId: project.projectId,
+            kind: "lease_expired",
+            actor,
+            workId: input.id,
+            summary: `租約已過期（原 owner ${expiredLease.previousOwner}，到期時間 ${expiredLease.leaseExpiresAt}），由 ${actor.name} 接手。`,
+            details: {
+              previousOwner: expiredLease.previousOwner,
+              previousWorkerSessionId: current.workerSessionId,
+              leaseExpiresAt: expiredLease.leaseExpiresAt,
+              newOwner: owner,
+            },
+            now,
+          });
+        }
 
         if (baseRefresh?.changed === true) {
           appendEvent(db, {
