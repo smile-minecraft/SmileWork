@@ -1,6 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { ERROR_CODES, SmileworkError } from "../shared/errors.ts";
+import { parseStoredObject } from "../shared/stored-json.ts";
 import { nowIso } from "../shared/time.ts";
+import { SCOPE_OVERRIDE_EXEMPTION } from "../verify/diff-hygiene.ts";
+import { ACCEPTANCE_CHANGE_KEYWORD } from "../work/gates.ts";
 
 /**
  * 確定性雙視角評分引擎：所有數字都只來自 SQLite 內的事實，不呼叫模型、不連網。
@@ -203,6 +206,39 @@ function compareText(left: string, right: string): number {
 
 function sliceKey(labels: Readonly<Record<string, string | null>>, order: readonly string[]): string {
   return order.map((field) => `${field}=${labels[field] ?? "∅"}`).join("|");
+}
+
+/** 事件 details 一律走專案的嚴格 JSON 解析，壞資料回 INTERNAL_ERROR 而不是被當成空值。 */
+function parseEventDetails(workId: string, details: string | null): Record<string, unknown> {
+  const parsed = parseStoredObject(details, {
+    entity: "工作",
+    id: workId,
+    field: "events.details",
+  });
+  return parsed ?? {};
+}
+
+/** 收集 ruling 與 acceptance_changed 事件裡可用來比對豁免關鍵字的文字。 */
+function rulingText(details: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const collect = (source: Record<string, unknown>): void => {
+    for (const key of ["decision", "rationale", "costIfWrong"]) {
+      const value = source[key];
+      if (typeof value === "string") parts.push(value);
+    }
+  };
+  collect(details);
+  const nested = details.ruling;
+  if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
+    collect(nested as Record<string, unknown>);
+  }
+  return parts.join("\n");
+}
+
+/** 與 diff-hygiene 的 mentions 一致：關鍵字必須是獨立詞，避免誤判含相同字串的長詞。 */
+function mentionsToken(text: string, token: string): boolean {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w-])${escaped}(?![\\w-])`, "i").test(text);
 }
 
 function normalizeSince(since: string | null | undefined): string | null {
@@ -433,18 +469,16 @@ function workerSliceReport(
   const sandboxCleanRate = sampleSize === 0 ? null : cleanSandbox / sampleSize;
   const stepEfficiency = sampleSize === 0 ? null : efficientSteps / sampleSize;
 
+  const outcomeComponents: ScoreComponent[] = [
+    { key: "firstPassRate", label: "一次通過率", weight: 70, value: firstPassRate },
+    { key: "abortFreeRate", label: "非中止比例", weight: 30, value: abortFreeRate },
+  ];
   const outcome: ScoreDimension = {
     key: "outcome",
     label: "Outcome（驗收品質）",
     weight: 0.5,
-    score: scoreComponents([
-      { key: "firstPassRate", label: "一次通過率", weight: 70, value: firstPassRate },
-      { key: "abortFreeRate", label: "非中止比例", weight: 30, value: abortFreeRate },
-    ]),
-    components: [
-      { key: "firstPassRate", label: "一次通過率", weight: 70, value: firstPassRate },
-      { key: "abortFreeRate", label: "非中止比例", weight: 30, value: abortFreeRate },
-    ],
+    score: scoreComponents(outcomeComponents),
+    components: outcomeComponents,
   };
   const contextComponents: ScoreComponent[] = [
     {
@@ -644,14 +678,15 @@ function loadOrchestratorFacts(
         leftOpen.add(event.work_id);
       }
       if (event.kind === "acceptance_changed") acceptanceChanged.add(event.work_id);
-      const details = parseEventDetails(event.details);
-      if (event.kind === "reviewed" && details.verdict === "reject") {
-        rejected.add(event.work_id);
-      }
-      if (event.kind === "ruling") {
+      // 只解析評分真的會讀的 details；其他事件即使壞掉也不影響分數。
+      const relevant =
+        event.kind === "reviewed" || event.kind === "ruling" || event.kind === "acceptance_changed";
+      if (relevant) {
+        const details = parseEventDetails(event.work_id, event.details);
+        if (event.kind === "reviewed" && details.verdict === "reject") rejected.add(event.work_id);
         const text = rulingText(details);
-        if (text.includes(ACCEPTANCE_CHANGE_KEYWORD)) acceptanceChanged.add(event.work_id);
-        if (text.includes(SCOPE_OVERRIDE_EXEMPTION)) scopeOverride.add(event.work_id);
+        if (mentionsToken(text, ACCEPTANCE_CHANGE_KEYWORD)) acceptanceChanged.add(event.work_id);
+        if (mentionsToken(text, SCOPE_OVERRIDE_EXEMPTION)) scopeOverride.add(event.work_id);
       }
     }
     const runs = db
@@ -681,7 +716,9 @@ interface OrchestratorSliceDraft {
   readonly sampleSize: number;
   readonly delegatedClosedCount: number;
   readonly delegatedFirstPassCount: number;
+  readonly leftOpenWorkCount: number;
   readonly specChurnCount: number;
+  readonly completedWorkCount: number;
   readonly scopeViolationCount: number;
   readonly planCostRaw: number | null;
   readonly drilldown: readonly string[];
@@ -693,9 +730,10 @@ function draftOrchestratorSlice(
 ): OrchestratorSliceDraft {
   let delegatedClosedCount = 0;
   let delegatedFirstPassCount = 0;
+  let leftOpenWorkCount = 0;
   let specChurnCount = 0;
+  let completedWorkCount = 0;
   let scopeViolationCount = 0;
-  let passedWorkCount = 0;
   let uncachedTotal = 0;
   const drilldown = new Set<string>();
 
@@ -706,12 +744,10 @@ function draftOrchestratorSlice(
     const acceptanceChanged = facts.acceptanceChanged.has(work.work_id);
     const rejected = facts.rejected.has(work.work_id);
     const scopeOverride = facts.scopeOverride.has(work.work_id);
-    const passed =
-      work.status === "done" &&
-      work.resolution === "completed" &&
-      !facts.failingEvidence.has(work.work_id);
+    const completed = work.status === "done" && work.resolution === "completed";
+    const passed = completed && !facts.failingEvidence.has(work.work_id);
 
-    if (passed) passedWorkCount += 1;
+    if (completed) completedWorkCount += 1;
     uncachedTotal += facts.uncachedByWork.get(work.work_id) ?? 0;
 
     if (delegated) {
@@ -720,7 +756,10 @@ function draftOrchestratorSlice(
     }
 
     const leftOpen = work.status !== "open" || facts.leftOpen.has(work.work_id);
-    if (leftOpen && (acceptanceChanged || rejected)) specChurnCount += 1;
+    if (leftOpen) {
+      leftOpenWorkCount += 1;
+      if (acceptanceChanged || rejected) specChurnCount += 1;
+    }
     if (scopeOverride) scopeViolationCount += 1;
 
     if (blocked || acceptanceChanged || rejected || scopeOverride) {
@@ -734,9 +773,11 @@ function draftOrchestratorSlice(
     sampleSize: bucket.works.length,
     delegatedClosedCount,
     delegatedFirstPassCount,
+    leftOpenWorkCount,
     specChurnCount,
+    completedWorkCount,
     scopeViolationCount,
-    planCostRaw: passedWorkCount === 0 ? null : uncachedTotal / passedWorkCount,
+    planCostRaw: completedWorkCount === 0 ? null : uncachedTotal / completedWorkCount,
     drilldown: sortedDrilldown,
   };
 }
@@ -751,7 +792,9 @@ function orchestratorSliceReport(
   const delegatedRate =
     delegatedClosed === 0 ? null : draft.delegatedFirstPassCount / delegatedClosed;
   const specStability =
-    sampleSize === 0 ? null : 1 - draft.specChurnCount / sampleSize;
+    draft.leftOpenWorkCount === 0
+      ? null
+      : 1 - draft.specChurnCount / draft.leftOpenWorkCount;
   const scopeHygiene =
     sampleSize === 0 ? null : 1 - draft.scopeViolationCount / sampleSize;
   const planCostRaw = draft.planCostRaw;
@@ -833,7 +876,9 @@ function orchestratorSliceReport(
       passedWorkCount: null,
       totalUncachedInputTokens: null,
       avgUncachedInputTokensPerPassedWork: null,
-      delegatedClosedCount,
+      delegatedClosedCount: draft.delegatedClosedCount,
+      leftOpenWorkCount: draft.leftOpenWorkCount,
+      completedWorkCount: draft.completedWorkCount,
       planCostRaw,
       planCostMedian,
     },

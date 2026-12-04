@@ -494,6 +494,29 @@ describe("worker 視角評分", () => {
     });
   });
 
+  test("projectId 只聚合指定專案", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      insertProject(fixture.db, "other-project");
+      insertWork(fixture.db, { workId: "w1", status: "done", resolution: "completed" });
+      insertWork(fixture.db, {
+        workId: "w9",
+        status: "done",
+        resolution: "completed",
+        projectId: "other-project",
+      });
+      ingest(fixture, [telemetryLine({ runId: "a1", workId: "w1", model: "model-a" })]);
+
+      const filtered = computeScores(fixture.db, { role: "worker", projectId: PROJECT_ID });
+      expect(filtered.filters.projectId).toBe(PROJECT_ID);
+      expect(filtered.slices).toHaveLength(1);
+      expect(findSlice(filtered, (slice) => slice.labels.model === "model-a").sampleSize).toBe(1);
+
+      const other = computeScores(fixture.db, { role: "worker", projectId: "other-project" });
+      expect(other.slices).toEqual([]);
+    });
+  });
+
   test("orchestrator 帶 comparePrefix 回驗證錯誤", async () => {
     await withScoreFixture((fixture) => {
       insertProject(fixture.db);
@@ -670,6 +693,7 @@ describe("orchestrator 視角評分", () => {
       expect(spec.weight).toBe(0.25);
       expect(componentRate(spec, "specStability")).toBeCloseTo(4 / 6, 10);
       expect(spec.score).toBe(66.7);
+      expect(claude.metrics.leftOpenWorkCount).toBe(6);
 
       // Scope Hygiene：6 筆中 x4 有 scope-override ruling → 1 - 1/6
       const scope = findDimension(claude, "scopeHygiene");
@@ -721,6 +745,92 @@ describe("orchestrator 視角評分", () => {
       const p3 = findSlice(report, (slice) => slice.labels.planId === "p3");
       expect(p3.sampleSize).toBe(2);
       expect(p3.metrics.planCostRaw).toBeCloseTo(50, 10);
+    });
+  });
+
+  test("spec 分母只算離開 open 的工作，plan cost 分母只算 done/completed", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      // s1 從未離開 open：不進 Spec Stability 分母。
+      insertWork(fixture.db, { workId: "s1", status: "open", createdBy: "claude", owner: "claude" });
+      // s2 done/failed：已離開 open，但不是 completed，只進 Spec 分母、不進 Plan Cost 分母。
+      insertWork(fixture.db, {
+        workId: "s2",
+        status: "done",
+        resolution: "failed",
+        createdBy: "claude",
+        owner: "opencode",
+        planId: "p9",
+      });
+      // s3 done/completed 但有失敗證據：進 Plan Cost 分母，但不計入一次通過。
+      insertWork(fixture.db, {
+        workId: "s3",
+        status: "done",
+        resolution: "completed",
+        createdBy: "claude",
+        owner: "claude",
+        planId: "p9",
+      });
+      insertEvidence(fixture.db, { workId: "s3", exitCode: 1 });
+      ingest(fixture, [
+        telemetryLine({ runId: "rs1", workId: "s2", model: "model-a", inputTokens: 100 }),
+        telemetryLine({ runId: "rs2", workId: "s3", model: "model-a", inputTokens: 200 }),
+      ]);
+
+      const report = computeScores(fixture.db, { role: "orchestrator" });
+      const claude = findSlice(report, (slice) => slice.labels.createdBy === "claude");
+      expect(claude.sampleSize).toBe(3);
+      expect(claude.metrics.leftOpenWorkCount).toBe(2);
+      expect(claude.metrics.completedWorkCount).toBe(1);
+      // 未快取 100 + 200 = 300，只有 s3 是 done/completed → 300
+      expect(claude.metrics.planCostRaw).toBeCloseTo(300, 10);
+      // 只有一個切片，中位數等於自己的原始值 → Plan Cost 標準化為 100
+      expect(findDimension(claude, "planCostEfficiency").score).toBe(100);
+      // 沒有人一次通過：s2 不是 completed、s3 有失敗證據
+      expect(componentRate(findDimension(claude, "delegationYield"), "delegatedFirstPassRate")).toBe(0);
+      // Spec 無 churn：1 - 0/2
+      expect(componentRate(findDimension(claude, "specStability"), "specStability")).toBeCloseTo(1, 10);
+    });
+  });
+
+  test("orchestrator 零分母子項回 null，總分只按剩餘維度重新正規化", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      insertWork(fixture.db, { workId: "o1", status: "open", createdBy: "claude", owner: "claude" });
+      const report = computeScores(fixture.db, { role: "orchestrator" });
+      const claude = findSlice(report, (slice) => slice.labels.createdBy === "claude");
+
+      // 沒有已結案的派工、沒有人離開 open、沒有 completed 工作 → 三個維度 null
+      expect(findDimension(claude, "delegationYield").score).toBeNull();
+      expect(findDimension(claude, "specStability").score).toBeNull();
+      expect(findDimension(claude, "planCostEfficiency").score).toBeNull();
+      expect(claude.metrics.planCostRaw).toBeNull();
+      expect(report.planCostMedian).toBeNull();
+      // 只剩 Scope Hygiene 有分母（未被 overridden）→ 100
+      expect(findDimension(claude, "scopeHygiene").score).toBe(100);
+      expect(claude.score).toBe(100);
+    });
+  });
+
+  test("事件 details 損壞時回 INTERNAL_ERROR，不當成空值", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      insertWork(fixture.db, { workId: "z1", status: "done", resolution: "completed" });
+      fixture.db
+        .query(
+          `INSERT INTO events (event_id, project_id, sequence, kind, actor, work_id, summary, details, created_at)
+           VALUES (?, ?, 1, 'ruling', 'claude-code', 'z1', '損壞的 ruling', '{not json', ?)`,
+        )
+        .run(randomUUID(), PROJECT_ID, "2026-12-02T00:00:00.000Z");
+
+      let error: unknown;
+      try {
+        computeScores(fixture.db, { role: "orchestrator" });
+      } catch (caught) {
+        error = caught;
+      }
+      expect((error as { code?: string } | null)?.code).toBe("INTERNAL_ERROR");
+      expect((error as { message?: string } | null)?.message).toContain("events.details");
     });
   });
 });
