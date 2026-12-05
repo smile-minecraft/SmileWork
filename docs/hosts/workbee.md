@@ -9,7 +9,7 @@ WorkBee 是執行端的蜂群調度器。它自己提供 MCP 伺服器（`workbe
 | 工單生命週期 | 依帶入的 `workId` 執行 | 建立、認領、送審、結案 |
 | 併發調度 | `bee_spawn`／`bee_status` 管理工蜂與 worktree | `work_ready` 提供互不衝突的待辦單 |
 | 驗收 | 回報結果與分支 | `verify_run` 取得證據、檢查 diff 與 `scopePaths` |
-| 資料落地 | 寫 `<workbeeDataDir>/transcripts/` 與 `telemetry.jsonl` | 唯讀索引 transcript，規劃中匯入 telemetry |
+| 資料落地 | 寫 `<workbeeDataDir>/transcripts/` 與 `telemetry.jsonl` | 唯讀索引 transcript，增量匯入 telemetry 並產出評分 |
 
 SmileWork 對 WorkBee 資料目錄全程唯讀：不寫入、不搬移、也不建立目錄。
 
@@ -40,7 +40,7 @@ export SMILEWORK_WORKBEE_DATA_DIR=/Volumes/WorkBee
 路徑下的兩個位置由 SmileWork 讀取：
 
 - `transcripts/<sessionId>.jsonl`：工蜂對話逐字稿，已知可用，見下一節。
-- `telemetry.jsonl`：每個 run 的遙測紀錄，匯入指令規劃中。
+- `telemetry.jsonl`：每個 run 的遙測紀錄，可用 `smilework telemetry ingest` 增量匯入，或在啟動 Studio（`bun run ui`）時由背景自動監聽匯入。
 
 `smilework doctor` 會檢查這個目錄，目錄不存在時只列警告（advisory），不會讓指令失敗。
 
@@ -49,8 +49,9 @@ export SMILEWORK_WORKBEE_DATA_DIR=/Volumes/WorkBee
 外接硬碟沒插上、掛載點不存在時，SmileWork 的行為是：
 
 - `smilework transcripts index` 照常成功：跳過 `workbee` 來源，其他來源（Claude Code、Codex、OpenCode、Pi）不受影響，`errors` 維持空陣列。
+- `smilework telemetry ingest` 與 Studio（`bun run ui`）的遙測監聽會安靜跳過（`ingest` 回傳提示警告），不會建立 `<workbeeDataDir>` 或拋出錯誤。
 - 不會建立 `<workbeeDataDir>` 或 `transcripts/`，也不會嘗試寫入。
-- 先前索引過的 WorkBee 內容仍留在索引裡，只是這次不增量更新；重新掛載後再跑一次 `transcripts index` 就會補齊。
+- 先前索引過的 WorkBee 對話與已匯入的遙測仍留在資料庫裡，只是這次不增量更新；重新掛載後再執行 `transcripts index`、`telemetry ingest`，或由連線中的 Studio 輪詢接上即可補齊。
 - `smilework doctor` 把「WorkBee 資料目錄」列為未建立或無法檢查的提示，不會擋下其他檢查。
 
 ## 對話索引
@@ -102,30 +103,41 @@ smilework transcripts status
 
 主代理（Orchestrator）、WorkBee MCP 與 SmileWork 的標準分工是五步：
 
-1. 主代理呼叫 SmileWork `work_ready`，取得多張待辦單。規劃中的 `disjointBatch: true` 會一次挑出 `scopePaths` 互不重疊、也不會撞上現有 `in_progress` 的整批任務，並附上租約已過期的 `expiredLeases`。
+1. 主代理呼叫 SmileWork `work_ready`（可傳 `disjointBatch: true` 或 `excludeConflicting: true`）。`disjointBatch: true` 會排除 `scopePaths` 為空的項目，一次挑出 `scopePaths` 互不重疊、也不會撞上未過期 `in_progress` 工作的整批任務，並在 `excludedConflicts` 回報排除筆數；回傳結果也會附上 `expiredLeases`，列出租約已過期的進行中工作（含 `workId`、`owner`、`workerSessionId`、`leaseExpiresAt`、`scopePaths`）。
 2. 主代理呼叫 WorkBee `bee_spawn`，帶入 `projectId`、`workId`、`scopePaths`、`profile: "editor"`、`keepWorktree: true`，取回每筆任務的 `sessionId`、`worktreePath` 與 `branchName`。
-3. 主代理對每張單呼叫 SmileWork `work_update`，把狀態改成 `in_progress` 並綁定 `worktreePath`、`branchName`。規劃中的 `workerSessionId` 與 `leaseTtlSeconds`（建議 300 秒）會一併寫入租約，讓逾時的工作可以帶 `takeover: true` 被接手，不會永久鎖住範圍。
-4. 主代理用 WorkBee `bee_status`（規劃中的 `wait: true`、`waitMode: "any"`）等工蜂完工，接著呼叫 SmileWork `verify_run` 取得驗收證據；通過後合併分支並 `work_complete` 結案。
+3. 主代理對每張單呼叫 SmileWork `work_update`，把狀態改成 `in_progress` 並綁定 `worktreePath`、`branchName`，同時寫入 `workerSessionId` 與 `leaseTtlSeconds`（整數 `1`–`86400` 秒，建議 `300` 秒；同一個 `owner` 進行中再次傳入 `leaseTtlSeconds` 可續期）。租約逾時後，工作會出現在 `work_ready` 的 `expiredLeases` 中，供其他代理帶 `takeover: true` 接手，不會永久鎖住範圍。
+4. 主代理透過 WorkBee 端的 `bee_status`（如 `wait: true`、`waitMode: "any"` 等等待機制依 WorkBee 端實際版本為準）等工蜂完工，接著呼叫 SmileWork `verify_run` 取得驗收證據；通過後合併分支並 `work_complete` 結案。
 5. WorkBee 在結案時寫入 `<workbeeDataDir>/telemetry.jsonl`，必要時同步寫 `<workbeeDataDir>/transcripts/<sessionId>.jsonl`。Transcript 由 `smilework transcripts index` 增量納入；telemetry 的匯入與評分見下一節。
 
-第 1、3、4 步標成「規劃中」的參數目前尚未提供，現階段請用既有的 `work_ready`、`work_update`（含 `takeover`）與 `verify_run`；本節列的是對接時要對齊的目標介面，不是已經可以呼叫的欄位。
+## 遙測與評分
 
-## 遙測與評分（規劃中）
-
-以下兩個指令**規劃中，尚未提供**，目前執行會得到未知子命令的錯誤：
+以下兩個 CLI 指令皆已提供：
 
 ```sh
-# 匯入外接碟或預設目錄的 WorkBee 遙測
-smilework telemetry ingest --json
+# 增量匯入外接碟或預設目錄的 WorkBee 遙測
+smilework telemetry ingest [--json]
 
-# 檢視子代理評分表（依 harness / model / profile / promptPrefixHash）
+# 檢視 Worker 或 Orchestrator 評分表
 smilework score --role worker --project . --since 7d --group-by harness,model,profile
+smilework score --role orchestrator --project . --since 7d --group-by createdBy
 ```
 
-規劃中的行為是：`telemetry ingest` 以 `run_id` 冪等匯入 `run_telemetry`，缺 `projectId` 時依 `workId`、`projectRoot` 反查；`score` 以確定性 SQL 統計出 Worker 視角（驗收品質、快取與成本、執行健康度）與 Orchestrator 視角（派工一次通過率、規格穩定度、範圍切分準度、計畫單位成本）兩張表，不呼叫模型。在那之前，`transcript_search` 與 `transcript_read` 是查 WorkBee 對話的唯一入口。
+- **`smilework telemetry ingest [--json]`**：依上述四層 `workbeeDataDir` 路徑以唯讀方式增量讀取 `telemetry.jsonl`，以 `run_id` 冪等寫入 `run_telemetry`，並以 `inode` 與位元組 `offset` 追蹤游標（支援 `.1` 輪替補讀與截斷重讀）。若遙測行缺少 `projectId`，會依 `workId` 所屬專案或 `projectRoot`（含已登記 worktree 路徑）自動補齊；資料目錄或檔案不存在時回傳非致命警告並正常結束。
+- **`smilework score --role worker|orchestrator [--project <路徑>] [--since <時間>] [--group-by <欄位>] [--compare-prefix <A> <B>] [--json]`**：以確定性 SQL 聚合本地資料庫（0–100 分，四捨五入至小數一位），不呼叫模型、不連網：
+  - **`--role worker`**：聚合 `run_telemetry`，從 `Outcome`（50%：一次通過率、非中止比例）、`Context & Cache`（30%：加權快取命中率、前綴穩定度、輸出溢流控制）與 `Execution`（20%：Preflight 通過率、沙箱乾淨率、步數效率）三個維度評分，並計算通過工作的平均 uncached input tokens。支援 `--group-by`（`harness`、`model`、`profile`、`promptPrefixHash`，預設 `harness,model,profile`）與 `--compare-prefix <A> <B>`（兩個 `promptPrefixHash` 的 A/B 切片對照）。
+  - **`--role orchestrator`**：聚合工作、事件、證據與 `run_telemetry`，從 `Delegation Yield`（40%：派工一次通過率）、`Spec Stability`（25%：規格穩定度）、`Scope Hygiene`（20%：範圍切分準度）與 `Plan Cost Efficiency`（15%：依專案中位數標準化的計畫單位成本）四個維度評分。支援 `--group-by`（`createdBy`、`createdByModel`、`planId`，預設 `createdBy`）。
+  - **`--project` 與 `--since`**：省略 `--project` 時跨專案聚合；`--since` 支援 ISO 8601 時間或相對時間（`7d`／`24h`／`30m`），`worker` 比對 `ended_at`、`orchestrator` 比對 `created_at`。樣本數小於 5 的切片會標註低樣本警示，並列出每個切片的問題工作 ID 供下鑽追查。
+
+## SmileWork Studio 監控與評分分析
+
+從原始碼執行 `bun run ui` 啟動 SmileWork Studio 後，可直接在網頁介面檢視多路工蜂狀態與評分報表：
+
+- **自動監聽遙測**：只要有瀏覽器連線，Studio 後端就會自動監聽並背景增量匯入 `<workbeeDataDir>/telemetry.jsonl`（同時搭配定時輪詢補底），匯入新紀錄後透過 WebSocket 即時推播更新；外接硬碟未掛載或資料目錄不存在時會安靜跳過，不建立目錄也不拋錯，待掛載後自動接上。
+- **Swarm Live 多路展開面板**：看板頂部的即時代理動態列（`LiveAgents`）可展開檢視每位代理同時執行的多路工蜂任務，逐筆顯示 `workerSessionId`（`session: ...`）、精簡 `worktreePath` 與即時租約倒數狀態（如 `剩餘 Xm Ys` 或 `租約已過期` 警示）。
+- **評分總覽（Scorecard）**：切換至「評分總覽」分頁可切換 `Worker 子代理` 與 `Orchestrator 主代理` 雙視角，依時間區間（全部／`24h`／`7d`／`30d`）、專案範圍（僅目前專案／全部專案）、分組欄位勾選及 Worker A/B 前綴對照篩選切片。點選任一切片可下鑽列出問題工作 ID（最多 50 筆），再點選工作 ID 即可檢視對應的 `run_telemetry` 執行明細（`runId`、`sessionId`、`harness`、`model`、`steps`、`uncached` tokens、`duration` 與 `completedCommit`），並可直接開啟工作詳情或跳轉對話紀錄。
 
 ## 確認連線
 
 先跑一次 `smilework doctor`，確認「WorkBee 資料目錄」顯示的路徑是外接碟掛載點；外接碟沒插上時只會是提示，不算失敗。接著在 WorkBee 端用 `workbee mcp` 註冊它自己的伺服器，`bee_*` 工具由 WorkBee 提供，SmileWork 不需要、也不會轉發。
 
-要確認 transcript 這一側通了，先在資料目錄放一份 v1 session，執行 `smilework transcripts index` 後用 `smilework transcripts status` 看 `workbee` 來源的筆數；再用 `transcript_search` 帶 `source: "workbee"` 搜尋關鍵字，確認 `sessionRef` 是 `workbee:<sessionId>`。
+要確認 transcript 這一側通了，先在資料目錄放一份 v1 session，執行 `smilework transcripts index` 後用 `smilework transcripts status` 看 `workbee` 來源的筆數；再用 `transcript_search` 帶 `source: "workbee"` 搜尋關鍵字，確認 `sessionRef` 是 `workbee:<sessionId>`。要確認遙測匯入通了，可執行 `smilework telemetry ingest --json` 檢視 `inserted` 與游標狀態，再用 `smilework score --role worker` 或在 Studio 的「評分總覽」分頁確認報表輸出。
