@@ -7,6 +7,7 @@ import { command as importCommand } from "./import.ts";
 import { command as link } from "./link.ts";
 import { command as mcp } from "./mcp.ts";
 import { command as project } from "./project.ts";
+import { command as score } from "./score.ts";
 import { command as telemetry } from "./telemetry.ts";
 import { command as transcripts } from "./transcripts.ts";
 import { command as usage } from "./usage.ts";
@@ -24,4 +25,5 @@ export const commands: Readonly<Record<string, Command>> = {
   usage,
   project,
   telemetry,
+  score,
 };
