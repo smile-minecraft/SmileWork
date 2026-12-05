@@ -54,6 +54,7 @@
     "@modelcontextprotocol/client": "^2.4.0",
     "@types/bun": "^1.4.4",
     "ajv": "^8.20.0",
+    "gpt-tokenizer": "3.0.1",
     "typescript": "^5.9.3"
   },
   "engines": {
