@@ -145,6 +145,38 @@ function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
+/** git commit -v 插在訊息檔裡的剪裁線；這一行與其後內容在提交時整段丟棄。 */
+const SCISSORS_LINE = "# ------------------------ >8 ------------------------";
+
+/**
+ * 依 git commit -v 的實際結構造出說明註解與剪裁線之後的 diff 區塊；
+ * 第一行是空行，用來和前面的訊息主體隔開。
+ */
+function verboseTail(diffLines: readonly string[] = []): string[] {
+  return [
+    "",
+    "# Please enter the commit message for your changes. Lines starting",
+    "# with '#' will be ignored, and an empty message aborts the commit.",
+    "#",
+    "# On branch main",
+    "# Changes to be committed:",
+    "#\tmodified:   a.txt",
+    "#",
+    SCISSORS_LINE,
+    "# Do not modify or remove the line above.",
+    "# Everything below it will be ignored.",
+    "diff --git a/a.txt b/a.txt",
+    "index 1111111..2222222 100644",
+    "--- a/a.txt",
+    "+++ b/a.txt",
+    "@@ -1 +1,2 @@",
+    " a",
+    "+change",
+    ...diffLines,
+    "",
+  ];
+}
+
 /** 失敗也要看得到輸出的 git 呼叫；runGit 遇到非零結束會丟錯。 */
 async function gitWithEnvironment(
   cwd: string,
@@ -491,6 +523,112 @@ describe("prepare-commit-msg trailer hook", () => {
       const withBlock = await commitMessage(repo);
       expect(withBlock).toContain(`Refs: 42\nSmileWork-Id: ${workId}`);
       expect(countOccurrences(withBlock, "SmileWork-Id:")).toBe(1);
+    });
+  }, 30_000);
+
+  test("commit -v 的剪裁線：trailer 插在剪裁線之前，剪裁線與 diff 逐字保留", async () => {
+    await withCliEnvironment("cli-hooks-trailer-scissors", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedBoundWork(repo, context.home, env, {
+        status: "in_progress",
+        branchName: "main",
+      });
+      await runCli(["hooks", "install", "--project", repo, "--prepare-commit-msg"], env);
+
+      const messageFile = join(context.root, "verbose-message.txt");
+      const head = "feat: verbose commit";
+      writeFileSync(messageFile, [head, ...verboseTail()].join("\n"), "utf8");
+
+      const applied = await runCli(["hooks", "trailer", messageFile, "message"], env, repo);
+      expect(applied.exitCode).toBe(0);
+      expect(applied.stderr).toBe("");
+
+      // trailer 要在說明註解與剪裁線之前，剪裁線與其後的 diff 一個位元都不能動。
+      const expected = [head, "", `SmileWork-Id: ${workId}`, ...verboseTail()].join("\n");
+      const written = readFileSync(messageFile, "utf8");
+      expect(written).toBe(expected);
+      expect(written.indexOf(`SmileWork-Id: ${workId}`)).toBeLessThan(
+        written.indexOf(SCISSORS_LINE),
+      );
+
+      // 同一個訊息檔再跑一次時，剪裁線前已有 trailer 就不再附加。
+      const again = await runCli(["hooks", "trailer", messageFile, "message"], env, repo);
+      expect(again.exitCode).toBe(0);
+      expect(readFileSync(messageFile, "utf8")).toBe(expected);
+    });
+  }, 30_000);
+
+  test("diff 裡出現 trailer 樣式的文字不影響判斷", async () => {
+    await withCliEnvironment("cli-hooks-trailer-scissors-diff", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedBoundWork(repo, context.home, env, {
+        status: "in_progress",
+        branchName: "main",
+      });
+      await runCli(["hooks", "install", "--project", repo, "--prepare-commit-msg"], env);
+
+      const messageFile = join(context.root, "verbose-noise.txt");
+      const head = "feat: verbose commit";
+      // diff 裡原樣出現同一筆工作的 trailer 文字，不能因此判定「已存在」。
+      const diffLines = [`+	SmileWork-Id: ${workId}`];
+      writeFileSync(messageFile, [head, ...verboseTail(diffLines)].join("\n"), "utf8");
+
+      const applied = await runCli(["hooks", "trailer", messageFile, "message"], env, repo);
+      expect(applied.exitCode).toBe(0);
+
+      const expected = [head, "", `SmileWork-Id: ${workId}`, ...verboseTail(diffLines)].join("\n");
+      const written = readFileSync(messageFile, "utf8");
+      expect(written).toBe(expected);
+      // 一份是補上的 trailer，一份是 diff 內容；兩者都在，而且只有前者在剪裁線之前。
+      expect(countOccurrences(written, `SmileWork-Id: ${workId}`)).toBe(2);
+      expect(written.indexOf(`SmileWork-Id: ${workId}`)).toBeLessThan(
+        written.indexOf(SCISSORS_LINE),
+      );
+
+      // 剪裁線前已有同一筆 trailer 時不再附加，diff 裡那一份也不會被誤認。
+      const again = await runCli(["hooks", "trailer", messageFile, "message"], env, repo);
+      expect(again.exitCode).toBe(0);
+      expect(readFileSync(messageFile, "utf8")).toBe(expected);
+    });
+  }, 30_000);
+
+  test("git commit -v 之後提交訊息保留 trailer，diff 不會進到訊息", async () => {
+    await withCliEnvironment("cli-hooks-trailer-verbose-commit", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedBoundWork(repo, context.home, env, {
+        status: "in_progress",
+        branchName: "main",
+      });
+      await runCli(["hooks", "install", "--project", repo, "--prepare-commit-msg"], env);
+
+      await stageFile(repo, "verbose.txt", "verbose 的內容\n");
+      const template = join(context.root, "template.txt");
+      writeFileSync(template, "feat: verbose commit\n", "utf8");
+      // commit -v 只在使用編輯器時把剪裁線與 diff 接進訊息檔；編輯器原樣放行，
+      // 所以提交訊息會是由 hook 放進剪裁線之前的那份內容。
+      await commitWithEnvironment(repo, ["commit", "-v", "-t", template], {
+        ...env,
+        GIT_EDITOR: "true",
+      });
+
+      const committed = await commitMessage(repo);
+      expect(committed).toBe(`feat: verbose commit\n\nSmileWork-Id: ${workId}`);
+      expect(committed).not.toContain("diff --git");
     });
   }, 30_000);
 
