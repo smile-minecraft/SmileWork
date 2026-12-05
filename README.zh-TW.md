@@ -1,10 +1,17 @@
 # SmileWork
 
-[English](README.md) | 繁體中文 | [简体中文](README.zh-CN.md)
+[![npm version](https://img.shields.io/npm/v/smilework)](https://www.npmjs.com/package/smilework)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Bun >= 1.3.0](https://img.shields.io/badge/bun-%3E%3D1.3.0-black)](https://bun.sh)
+[![llms.txt](https://img.shields.io/badge/llms.txt-enabled-0f766e)](llms.txt)
 
-SmileWork 是跨代理共用的本機 MCP 伺服器。它透過 stdio 連上 Claude Code、OpenCode、Codex、Pi 等宿主，讓同一個專案的工作、證據、知識與對話索引由同一份資料庫管理。資料保存在 `~/.smilework/`，伺服器本身不呼叫 LLM，也不連網。
+[English](README.md) | 繁體中文 | [简体中文](README.zh-CN.md) | [llms.txt](llms.txt)
 
-目前版本是 0.4.1。用 `bun add -g smilework` 安裝後執行 `smilework`，也可以從原始碼執行。
+**專為多代理協作編程設計的本機 Model Context Protocol (MCP) 伺服器：整合 SQLite 工作閘門、伺服器驗證、工蜂租約調度、遙測評分卡、知識庫與對話索引。**
+
+SmileWork 透過 stdio 連上 Claude Code、OpenCode、Codex、Pi 與 WorkBee 等 AI 編程宿主，讓同一個專案的工作、伺服器驗證證據、版本化知識、執行遙測與跨宿主對話索引由同一份 SQLite 資料庫管理（保存於 `~/.smilework/`）。伺服器本身不呼叫 LLM，也不連網。
+
+目前版本是 0.5.0。用 `bun add -g smilework` 安裝後執行 `smilework`，也可以從原始碼執行。
 
 ## 提供什麼
 
@@ -225,6 +232,7 @@ bun run ui
 
 ## 文件
 
+- [LLM 專案摘要（llms.txt）](llms.txt)
 - [文件索引](docs/README.md)
 - [宿主設定](docs/hosts/README.md)
 - [驗證合約](docs/verify-contracts.md)

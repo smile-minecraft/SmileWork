@@ -1,0 +1,80 @@
+# SmileWork
+
+> SmileWork is a local-first Model Context Protocol (MCP) stdio server, CLI, and optional local web console (`SmileWork Studio`) shared across AI coding agents. Version 0.5.0 stores projects, work items, server-issued verification evidence, signals, versioned knowledge, swarm run telemetry, and multi-host transcript indexes in a single local SQLite database (`~/.smilework/`). SmileWork never calls LLMs and makes no network requests.
+
+SmileWork enforces completion and review gates in code rather than prompt conventions. Agents connect over MCP stdio using one of three fixed tool profiles (`worker`: 12 tools within a 3,000 `o200k_base` token budget, `curator`: 15 tools, `full`: 21 tools). Multiple hosts (Claude Code, OpenCode, Codex, Pi, and WorkBee swarm workers) can share the same project database concurrently via SQLite WAL mode and `busy_timeout`.
+
+## Quick Start
+
+- Install globally: `bun add -g smilework` (requires Bun >= 1.3.0)
+- Run from source: `bun install && bun run src/cli/index.ts --help`
+- Check environment: `smilework doctor --json`
+- Start MCP stdio server: `smilework mcp`
+- Start local Studio board (from source, binds `127.0.0.1:4173`): `bun run ui`
+
+Key environment variables:
+- `SMILEWORK_PROFILE`: `worker` (default), `curator`, or `full`
+- `SMILEWORK_ACTOR`: agent actor name recorded on work items, reviews, and events
+- `SMILEWORK_MODEL`: model identifier recorded alongside actor metadata
+- `SMILEWORK_PROJECT`: explicit project root path (defaults to nearest git root or `.ultrawork/tasks.json`, falling back to `cwd`)
+- `SMILEWORK_HOME`: overrides data directory (default `~/.smilework`)
+- `SMILEWORK_WORKBEE_DATA_DIR` / `WORKBEE_DATA_DIR`: read-only WorkBee data directory for swarm transcripts and `telemetry.jsonl` (default `~/.workbee`)
+
+## MCP Surface (21 Tools, 3 Resources, 3 Prompts)
+
+Tools by domain:
+- **Work** (`worker`, `full`; `curator` has `work_get`, `work_list`): `work_create`, `work_get`, `work_list`, `work_ready`, `work_update`, `work_complete`, `work_review`
+- **Verify** (`worker`, `full`): `verify_run` (allowlisted runners: `bun`, `npm`, `pytest`, `cargo`, `gradle`, `swift`, or `script` for `scripts/{verify,check,test}.sh`)
+- **Status** (`worker`, `curator`, `full`): `status`
+- **Signals** (`curator`, `full`; `worker` has `signal_note`): `signal_note`, `signal_list`, `signal_mark`
+- **Knowledge** (`curator`, `full`; `worker` has `knowledge_search`, `knowledge_read`): `knowledge_search`, `knowledge_read`, `knowledge_write`, `knowledge_retire`, `knowledge_promote`, `knowledge_history`, `knowledge_revert`
+- **Transcripts** (`curator`, `full`): `transcript_search`, `transcript_read`
+
+MCP Resources:
+- `smilework://board/{projectId}` (`work_board`): project work board grouped by status
+- `smilework://work/{id}` (`work_item`): single work item brief, acceptance criteria, dependencies, and evidence
+- `smilework://knowledge/index/{scope}` (`knowledge_index`): active knowledge index (`project`, `global`, or `all`)
+
+MCP Prompts:
+- `brief`: generate a work assignment brief with related knowledge and handoffs
+- `review`: independent code and evidence review checklist
+- `consolidate`: curator workflow for unconsumed signals and aging/ineffective knowledge candidates
+
+## Verification Gates & Swarm Coordination
+
+- **Risk-tiered gates**: medium- and high-risk work items require passing `verify_run` evidence on the current git `treeFingerprint`, diff hygiene checks (blocking newly added `@ts-ignore`, `eslint-disable`, skipped tests, etc.), and `scopePaths` checks on both `in_progress -> review` and `work_complete`. High-risk work also requires a non-owner `approve` via `work_review`.
+- **Repro chain & loop breaker**: `workType: "bugfix"` enables `requireRepro` by default (requiring fail-then-pass evidence across workspace fingerprint changes). `verify_run` transitions an item to `blocked` after 3 consecutive identical `errorSignature` failures across edits or upon reaching `maxVerifyAttempts`.
+- **Path verification contracts**: `.smilework/verify-contracts.json` (v1) enforces required allowlisted checks when matching files or `scopePaths` change.
+- **Worktree binding & swarm leases**: `work_update` binds `worktreePath`, `branchName`, `workerSessionId`, and `leaseTtlSeconds` (`1`–`86400`s). `verify_run`, review submission, and completion execute against the bound worktree; `work_ready` reports `scopeConflicts`, `expiredLeases`, and supports `disjointBatch: true` for conflict-free parallel dispatch.
+- **Deterministic scorecards**: `smilework telemetry ingest` incrementally imports WorkBee `telemetry.jsonl`; `smilework score --role worker|orchestrator` computes deterministic 0–100 scorecards with A/B prompt-prefix comparison.
+
+## CLI Commands
+
+- `smilework mcp`: start the MCP stdio server
+- `smilework doctor [--json]`: inspect configuration, SQLite DB, project resolution, skill links, transcript index, and WorkBee directory
+- `smilework project list|relink`: list registered projects or relink moved paths
+- `smilework hooks install|uninstall|status|check`: manage optional `pre-commit` ID guard and opt-in `--prepare-commit-msg` `SmileWork-Id` trailer hook
+- `smilework transcripts status|index`: inspect or build/update the multi-host transcript index (Claude Code, Codex, OpenCode, Pi, WorkBee)
+- `smilework telemetry ingest [--json]`: idempotently ingest WorkBee `telemetry.jsonl`
+- `smilework score --role worker|orchestrator`: compute Worker or Orchestrator scorecards
+- `smilework link`: symlink skills into host skill directories (`--host all|claude|pi`)
+- `smilework export|export-v3|import`: export/import `smilework-export` v1 bundles and migrate legacy `.ultrawork/` data
+- `smilework usage record`: record a tool or knowledge usage event
+
+## Documentation
+
+- [README (English)](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/README.md): full overview, installation, host snippets, workflow, CLI reference, and limitations
+- [README (繁體中文)](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/README.zh-TW.md): Traditional Chinese documentation
+- [README (简体中文)](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/README.zh-CN.md): Simplified Chinese documentation
+- [Docs Index](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/README.md): documentation index
+- [Host Configuration Guide](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/hosts/README.md): shared environment variables, profiles, two-layer JSONC config, parallel worktrees, and long-running verification
+- [Claude Code Host Setup](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/hosts/claude-code.md): Claude Code MCP integration
+- [OpenCode Host Setup](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/hosts/opencode.md): OpenCode MCP integration
+- [Codex Host Setup](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/hosts/codex.md): Codex MCP integration
+- [Pi Host Setup](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/hosts/pi.md): Pi MCP integration and session indexing
+- [Curator Guide](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/hosts/curator.md): curator profile setup and knowledge consolidation workflow
+- [WorkBee Swarm Guide](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/hosts/workbee.md): swarm orchestration, read-only `workbeeDataDir`, transcript v1 contract, telemetry ingest, scorecards, and Studio monitoring
+- [Verification Contracts](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/verify-contracts.md): `.smilework/verify-contracts.json` v1 format and exemptions
+- [Export Format v1 Spec](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/docs/export-format-v1.md): `smilework-export` v1 package structure and versioning rules
+- [Export Format v1 JSON Schema](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/schemas/export-v1/export-v1.schema.json): machine-readable JSON Schema
+- [Changelog](https://raw.githubusercontent.com/smile-minecraft/SmileWork/main/CHANGELOG.md): release history and changes
