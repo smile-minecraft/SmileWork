@@ -19,5 +19,6 @@
 
 ## 其他文件
 
+- LLM 專案摘要：[llms.txt](../llms.txt)
 - 專案說明與開發指令：[README.md](../README.md)
 - 版本變更：[CHANGELOG.md](../CHANGELOG.md)

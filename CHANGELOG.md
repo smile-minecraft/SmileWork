@@ -1,5 +1,33 @@
 # 變更紀錄
 
+## 0.5.0 - 2026-12-05
+
+這個版本加入多路工蜂（Swarm）租約調度、綁定 worktree 驗證與 WorkBee 遙測／評分體系，補齊 WorkBee 對話索引、選配 `SmileWork-Id` commit trailer hook，以及 SmileWork Studio 的 Swarm Live 與評分總覽工作區，並新增 `llms.txt` 與 SEO 強化。
+
+### 新增
+
+- Swarm 租約與不重疊整批派發（`#16`、`#20`）：migration 0006 在 `work_items` 新增 `worker_session_id`、`lease_expires_at` 與 `completed_commit`；`work_update` 支援 `workerSessionId` 與 `leaseTtlSeconds`（`1`–`86400` 秒）並於接手過期租約時寫入 `lease_expired` 事件；`work_ready` 回傳 `expiredLeases` 並支援 `disjointBatch: true` 貪婪挑選 `scopePaths` 互不重疊的整批工作。
+- WorkBee 遙測匯入與確定性評分卡（`#16`、`#19`、`#22`）：migration 0006 新增 `run_telemetry` 資料表與四層解析 `workbeeDataDir`；新增 `smilework telemetry ingest [--json]` 以 `inode`＋位元組 `offset` 游標唯讀冪等匯入 `telemetry.jsonl`（支援 `.1` 輪替補讀與截斷重讀）；新增 `smilework score --role worker|orchestrator` 計算 Worker（`Outcome` 50%／`Context & Cache` 30%／`Execution` 20%）與 Orchestrator（`Delegation Yield` 40%／`Spec Stability` 25%／`Scope Hygiene` 20%／`Plan Cost Efficiency` 15%）評分表，支援 `--project`、`--since`、`--group-by`、`--compare-prefix` A/B 前綴對照與低樣本警示。
+- WorkBee 對話索引（`#17`）：`transcripts` 新增唯讀 `workbee` 來源配接器，驗證 `<workbeeDataDir>/transcripts/<sessionId>.jsonl` v1 契約並以 `[work=… run=… step=…]` 前置標記保留可搜尋脈絡；外接硬碟未掛載時安靜跳過，不影響其他來源；`doctor` 在資料目錄不存在時列為非致命提示。
+- 綁定 worktree 驗證與完成 commit 追蹤（`#23`）：工作綁定 `worktreePath` 後，`verify_run`、送審與結案皆以該 worktree 為執行根目錄（遺失時以 `INVALID_CWD` fail closed），`work_complete` 會把目標 git HEAD 寫入 `completedCommit`（非 git 專案為 null）。
+- 選配 `prepare-commit-msg` trailer hook（`#18`）：`smilework hooks install --prepare-commit-msg`（選用、預設關閉）可在單一 `in_progress` 工作分支的提交自動附上 `SmileWork-Id: <workId>` trailer；`smilework hooks status` 同時顯示 `pre-commit` 與 `prepare-commit-msg` 安裝狀態。
+- SmileWork Studio Swarm Live 與評分總覽（`#27`、`#28`）：Web API 暴露租約明細、`score` 與 `run_telemetry` 查詢，並在瀏覽器連線時背景監聽增量匯入 `telemetry.jsonl`；前端 `LiveAgents` 支援展開多路工蜂狀態與即時租約倒數，新增「評分總覽（Scorecard）」工作區供切片下鑽問題工作 ID、執行明細與對話紀錄。
+- 文件與可發現性（`#17`、`#29`）：新增並更新 `docs/hosts/workbee.md`，同步三語 `README`、`docs/README.md` 與 `docs/hosts/README.md`；新增專案根目錄 `llms.txt`（納入 npm `files` 清單）並優化 `package.json` 與 `README` SEO 敘述與關鍵字。
+
+### 變更
+
+- `worker` profile 維持 12 個工具與 3,000 `o200k_base` token 預算上限（`#21`、`#26`）：精簡 `work_ready`／`work_update` 描述與重複的 Zod 範圍說明（domain 層仍維持嚴格邊界驗證），測試改直接依賴 `gpt-tokenizer` 精確計算，移除 chars/4 靜默回退。
+- 統一訊號計數來源（`#15`）：`consolidate` prompt 改由 `src/signal/store.ts` 的共用儲存狀態映射讀取未處理訊號數，確保與 `signal_list status=new` 一致。
+
+### 修正
+
+- `isPathInScope` 支援 glob 形式 `scopePaths` 比對（`#24`），避免合法範圍內檔案在送審或結案時誤判越界。
+- `prepare-commit-msg` trailer hook 改於 `git commit -v` 的 scissors 分隔線上方插入與檢測（`#25`），避免 trailer 連同 diff 預覽一起被 git 捨棄。
+
+### 已知限制
+
+- 延續 0.4.1／0.4.0 的匯出與看板結構限制：`smilework-export` v1 尚未包含知識 `scopePaths` 與工作 `baseCommit` 獨立欄位；SmileWork Studio（`apps/web`）仍從原始碼啟動且只綁定 loopback；`workbeeDataDir` 僅以唯讀方式存取，外接硬碟未掛載時不建立目錄也不更新遙測與對話。
+
 ## 0.4.1 - 2026-11-30
 
 這個版本補上審查基準同步機制：功能分支 rebase 或 merge 到新上游後，可由伺服器把工作的 `baseCommit` 前進到受信任上游與 HEAD 的 merge-base，避免上游帶入的改動卡住送審與結案。

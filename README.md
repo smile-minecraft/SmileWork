@@ -1,10 +1,17 @@
 # SmileWork
 
-English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md)
+[![npm version](https://img.shields.io/npm/v/smilework)](https://www.npmjs.com/package/smilework)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Bun >= 1.3.0](https://img.shields.io/badge/bun-%3E%3D1.3.0-black)](https://bun.sh)
+[![llms.txt](https://img.shields.io/badge/llms.txt-enabled-0f766e)](llms.txt)
 
-SmileWork is a local MCP server shared across agents. It connects over stdio to hosts such as Claude Code, OpenCode, Codex, and Pi so that work items, evidence, knowledge, and transcript indexes for the same project are managed in a single database. Data is stored in `~/.smilework/`. The server does not call LLMs and does not make network requests.
+English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [llms.txt](llms.txt)
 
-The current version is 0.4.1. Install it globally with `bun add -g smilework` and run `smilework`, or run it directly from source.
+**Local-first Model Context Protocol (MCP) server for multi-agent coding orchestration, verification gates, swarm leases, telemetry scorecards, and shared knowledge.**
+
+SmileWork connects over stdio to AI coding hosts such as Claude Code, OpenCode, Codex, Pi, and WorkBee so that work items, server-issued test evidence, versioned knowledge, run telemetry, and multi-host transcript indexes for the same project live in a single SQLite database (`~/.smilework/`). The server makes zero LLM calls and zero network requests.
+
+The current version is 0.5.0. Install it globally with `bun add -g smilework` and run `smilework`, or run it directly from source.
 
 ## What it provides
 
@@ -225,6 +232,7 @@ Studio includes:
 
 ## Docs
 
+- [LLM-friendly project summary (llms.txt)](llms.txt)
 - [Documentation index](docs/README.md)
 - [Host configuration](docs/hosts/README.md)
 - [Verification contracts](docs/verify-contracts.md)

@@ -1,17 +1,29 @@
 {
   "name": "smilework",
-  "version": "0.4.1",
-  "description": "跨代理共用的本機 MCP 伺服器，管理任務、證據與知識",
+  "version": "0.5.0",
+  "description": "Local MCP server for multi-agent coding: SQLite task gates, server verification, swarm leases, telemetry scorecards, knowledge base & transcript index",
   "license": "MIT",
   "author": "Smile <Jay950618@gmail.com>",
   "keywords": [
     "mcp",
+    "mcp-server",
     "model-context-protocol",
     "ai-agents",
+    "multi-agent",
+    "coding-agent",
+    "claude-code",
+    "opencode",
+    "codex",
+    "pi-agent",
+    "agent-orchestration",
     "task-management",
+    "verification",
     "knowledge-base",
+    "telemetry",
     "sqlite",
-    "bun"
+    "bun",
+    "typescript",
+    "llms-txt"
   ],
   "repository": {
     "type": "git",
@@ -34,7 +46,8 @@
     "README.zh-TW.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
-    "LICENSE"
+    "LICENSE",
+    "llms.txt"
   ],
   "scripts": {
     "test": "bun test",
