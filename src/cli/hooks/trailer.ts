@@ -39,10 +39,51 @@ export function formatTrailer(workId: string): string {
   return `${TRAILER_KEY}: ${workId}`;
 }
 
+/** git commit -v 接在訊息檔裡的剪裁線；這一行與其後內容在提交時整段丟棄。 */
+const SCISSORS_LINE = "# ------------------------ >8 ------------------------";
+
+interface MessageParts {
+  /** 剪裁線之前的內容，含剪裁線前的換行；沒有剪裁線時就是整份訊息。 */
+  head: string;
+  /** 剪裁線本身與其後內容，原樣保留；沒有剪裁線時是空字串。 */
+  rest: string;
+}
+
+/**
+ * 依剪裁線把訊息切成「剪裁線之前」與「剪裁線（含）之後」。
+ * 剪裁線之後是 git commit -v 附上的 diff，提交時會被丟掉，
+ * 所以 trailer 的判斷與插入都只能看前半段。
+ */
+function splitAtScissors(message: string): MessageParts {
+  let offset = 0;
+  for (const line of message.split("\n")) {
+    if (line.trimEnd() === SCISSORS_LINE) {
+      return { head: message.slice(0, offset), rest: message.slice(offset) };
+    }
+    offset += line.length + 1;
+  }
+  return { head: message, rest: "" };
+}
+
+/** 切開尾端的空白與 # 註解；git 的說明註解要留在 trailer 後面。 */
+function splitTrailingComments(text: string): { body: string; comments: string } {
+  const lines = text.split("\n");
+  let end = lines.length;
+  while (end > 0) {
+    const line = (lines[end - 1] ?? "").trim();
+    if (line !== "" && !line.startsWith("#")) break;
+    end -= 1;
+  }
+  const body = lines.slice(0, end).join("\n");
+  return { body, comments: text.slice(body.length) };
+}
+
 /** 訊息裡是否已有同一個工作的 trailer；已存在就不要再附加一次。 */
 export function hasTrailer(message: string, workId: string): boolean {
   const expected = formatTrailer(workId);
-  return message.split("\n").some((line) => line.trim() === expected);
+  return splitAtScissors(message)
+    .head.split("\n")
+    .some((line) => line.trim() === expected);
 }
 
 const TRAILER_LINE = /^[A-Za-z][A-Za-z0-9-]*:[ \t]+\S/;
@@ -52,20 +93,38 @@ const TRAILER_LINE = /^[A-Za-z][A-Za-z0-9-]*:[ \t]+\S/;
  * 否則 `feat: x` 這種標題會被當成 trailer 而少了空行。
  */
 export function endsWithTrailerBlock(message: string): boolean {
-  const paragraphs = message.replace(/\n+$/, "").split(/\n[ \t]*\n/);
+  const paragraphs = splitAtScissors(message)
+    .head.replace(/\n+$/, "")
+    .split(/\n[ \t]*\n/);
   if (paragraphs.length < 2) return false;
   const last = paragraphs[paragraphs.length - 1] ?? "";
   const lines = last.split("\n").filter((line) => line.trim() !== "");
   return lines.length > 0 && lines.every((line) => TRAILER_LINE.test(line.trim()));
 }
 
-/** 把 trailer 接在訊息尾端；最後一段已是 trailer 區塊時直接續接。 */
-export function appendTrailer(message: string, workId: string): string {
+/** 把 trailer 接在主體尾端；最後一段已是 trailer 區塊時直接續接。 */
+function appendToBody(body: string, workId: string): string {
   const line = formatTrailer(workId);
-  const body = message.replace(/\n+$/, "");
-  if (body === "") return `${line}\n`;
-  const separator = endsWithTrailerBlock(body) ? "\n" : "\n\n";
-  return `${body}${separator}${line}\n`;
+  const trimmed = body.replace(/\n+$/, "");
+  if (trimmed === "") return `${line}\n`;
+  const separator = endsWithTrailerBlock(trimmed) ? "\n" : "\n\n";
+  return `${trimmed}${separator}${line}\n`;
+}
+
+/**
+ * 把 trailer 接在訊息尾端；最後一段已是 trailer 區塊時直接續接。
+ * 訊息含 git commit -v 的剪裁線時只動剪裁線之前的部分，剪裁線與其後的 diff 逐字接回，
+ * 並把 trailer 放在尾端那段 # 說明註解之前；沒有剪裁線時行為不變。
+ */
+export function appendTrailer(message: string, workId: string): string {
+  const { head, rest } = splitAtScissors(message);
+  if (rest === "") return appendToBody(head, workId);
+
+  const trimmedHead = head.replace(/\n+$/, "");
+  const { body, comments } = splitTrailingComments(trimmedHead);
+  const trailer = appendToBody(body, workId);
+  const commentBlock = comments === "" ? "" : `\n${comments.replace(/^\n+/, "")}`;
+  return `${trailer}${commentBlock}${head.slice(trimmedHead.length)}${rest}`;
 }
 
 /**
