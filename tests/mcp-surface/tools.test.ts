@@ -172,12 +172,9 @@ describe("worker 的 tools/list 預算", () => {
       const chars4Estimate = Math.ceil(payload.length / 4);
       const exact = countO200kTokens(payload);
 
-      // 固定比例估算用 spike 相同的 chars/4；有 gpt-tokenizer 時以 o200k_base 精測。
+      // 量測方法：JSON.stringify(ListToolsResult) 以 o200k_base 精測；chars/4 只作為額外上限。
+      expect(exact).toBeLessThanOrEqual(3000);
       expect(chars4Estimate).toBeLessThanOrEqual(3000);
-      if (exact !== null) {
-        expect(exact).toBeLessThanOrEqual(3000);
-      }
-      expect(exact ?? chars4Estimate).toBeLessThanOrEqual(3000);
     });
   });
 });

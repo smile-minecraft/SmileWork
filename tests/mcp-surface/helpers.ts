@@ -1,7 +1,6 @@
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
+import { countTokens } from "gpt-tokenizer";
 import { join } from "node:path";
 import type { ReadResourceResult } from "@modelcontextprotocol/server";
 import { createGitRepo } from "../helpers/git.ts";
@@ -131,17 +130,9 @@ export function readResourceText(result: ReadResourceResult): string {
 }
 
 /**
- * 若工作區保留了 spike 的 gpt-tokenizer，就用 o200k_base 精測；
- * 乾淨環境沒有這個套件時回 null，由呼叫端改用固定比例估算。
+ * 以 o200k_base 精測 token 數：gpt-tokenizer 3.0.1 的預設編碼就是 o200k_base。
+ * 套件是 devDependency，缺席時解析失敗會直接讓測試失敗，不會退回固定比例估算。
  */
-export function countO200kTokens(text: string): number | null {
-  const spikeDir = join(repoRoot, ".ultrawork", "research", "spikes");
-  if (!existsSync(join(spikeDir, "node_modules", "gpt-tokenizer"))) return null;
-  try {
-    const require = createRequire(join(spikeDir, "package.json"));
-    const tokenizer = require("gpt-tokenizer") as { countTokens(input: string): number };
-    return tokenizer.countTokens(text);
-  } catch {
-    return null;
-  }
+export function countO200kTokens(text: string): number {
+  return countTokens(text);
 }
