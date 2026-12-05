@@ -42,7 +42,7 @@ MCP Prompts:
 
 ## Verification Gates & Swarm Coordination
 
-- **Risk-tiered gates**: medium- and high-risk work items require passing `verify_run` evidence on the current git `treeFingerprint`, diff hygiene checks (blocking newly added `@ts-ignore`, `eslint-disable`, skipped tests, etc.), and `scopePaths` checks on both `in_progress -> review` and `work_complete`. High-risk work also requires a non-owner `approve` via `work_review`.
+- **Risk-tiered gates**: medium- and high-risk work items require passing `verify_run` evidence on the current git `treeFingerprint`, diff hygiene checks (blocking newly added type-checker suppressions, linter disables, or skipped tests), and `scopePaths` checks on both `in_progress -> review` and `work_complete`. High-risk work also requires a non-owner `approve` via `work_review`.
 - **Repro chain & loop breaker**: `workType: "bugfix"` enables `requireRepro` by default (requiring fail-then-pass evidence across workspace fingerprint changes). `verify_run` transitions an item to `blocked` after 3 consecutive identical `errorSignature` failures across edits or upon reaching `maxVerifyAttempts`.
 - **Path verification contracts**: `.smilework/verify-contracts.json` (v1) enforces required allowlisted checks when matching files or `scopePaths` change.
 - **Worktree binding & swarm leases**: `work_update` binds `worktreePath`, `branchName`, `workerSessionId`, and `leaseTtlSeconds` (`1`–`86400`s). `verify_run`, review submission, and completion execute against the bound worktree; `work_ready` reports `scopeConflicts`, `expiredLeases`, and supports `disjointBatch: true` for conflict-free parallel dispatch.
