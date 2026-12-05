@@ -14,12 +14,45 @@ interface LiveAgentsProps {
   selectedWorkId: string | null;
   onOpenTask: (projectId: string, workId: string) => void;
   onRetry: () => void;
+  /** 供渲染測試與深連結強制展開；不寫入使用者偏好。 */
+  initialExpanded?: boolean;
+}
+
+function readExpanded(): boolean {
+  if (typeof localStorage === "undefined") return false;
+  return localStorage.getItem(EXPANDED_KEY) === "true";
+}
+
+function storeExpanded(expanded: boolean): void {
+  if (typeof localStorage === "undefined") return;
+  localStorage.setItem(EXPANDED_KEY, String(expanded));
 }
 
 function summarize(agents: LiveAgent[]): string {
   const projects = new Set(agents.flatMap((a) => a.tasks.map((t) => t.projectId)));
   const works = new Set(agents.flatMap((a) => a.tasks.map((t) => t.workId)));
   return `${agents.length} 個代理正在 ${projects.size} 個專案、${works.size} 項任務上工作`;
+}
+
+/** 四捨五入到秒，過期時回明確警示；無法解析的租約不顯示。 */
+export function formatLeaseRemaining(
+  leaseExpiresAt: string | null | undefined,
+  nowMs: number,
+): string | null {
+  if (!leaseExpiresAt) return null;
+  const expiresAt = Date.parse(leaseExpiresAt);
+  if (Number.isNaN(expiresAt)) return null;
+  const remainingSeconds = Math.ceil((expiresAt - nowMs) / 1000);
+  if (remainingSeconds <= 0) return "租約已過期";
+  const minutes = Math.floor(remainingSeconds / 60);
+  const seconds = remainingSeconds % 60;
+  return minutes > 0 ? `剩餘 ${minutes}m ${seconds}s` : `剩餘 ${seconds}s`;
+}
+
+export function shortWorktreePath(path: string | null | undefined): string | null {
+  if (!path) return null;
+  const parts = path.split("/").filter(Boolean);
+  return parts.slice(-2).join("/") || path;
 }
 
 export function LiveAgents({
@@ -29,14 +62,15 @@ export function LiveAgents({
   selectedWorkId,
   onOpenTask,
   onRetry,
+  initialExpanded,
 }: LiveAgentsProps) {
-  const [expanded, setExpanded] = useState(() => localStorage.getItem(EXPANDED_KEY) === "true");
-  useNow(15_000);
+  const [expanded, setExpanded] = useState(() => initialExpanded ?? readExpanded());
+  const now = useNow(15_000);
 
   const agents = snapshot?.agents ?? [];
   const toggle = () => {
     setExpanded((prev) => {
-      localStorage.setItem(EXPANDED_KEY, String(!prev));
+      storeExpanded(!prev);
       return !prev;
     });
   };
@@ -96,6 +130,7 @@ export function LiveAgents({
                 <AgentGroup
                   key={agent.actor}
                   agent={agent}
+                  now={now}
                   selectedWorkId={selectedWorkId}
                   onOpenTask={openTask}
                 />
@@ -150,10 +185,12 @@ function AgentChip({
 
 function AgentGroup({
   agent,
+  now,
   selectedWorkId,
   onOpenTask,
 }: {
   agent: LiveAgent;
+  now: number;
   selectedWorkId: string | null;
   onOpenTask: (projectId: string, workId: string) => void;
 }) {
@@ -167,8 +204,9 @@ function AgentGroup({
       <ul>
         {agent.tasks.map((task) => (
           <TaskRow
-            key={task.workId}
+            key={`${task.workId}:${task.workerSessionId ?? ""}`}
             task={task}
+            now={now}
             selected={task.workId === selectedWorkId}
             onOpen={() => onOpenTask(task.projectId, task.workId)}
           />
@@ -180,13 +218,19 @@ function AgentGroup({
 
 function TaskRow({
   task,
+  now,
   selected,
   onOpen,
 }: {
   task: LiveAgentTask;
+  now: number;
   selected: boolean;
   onOpen: () => void;
 }) {
+  const lease = formatLeaseRemaining(task.leaseExpiresAt, now);
+  const expired = lease === "租約已過期";
+  const worktree = shortWorktreePath(task.worktreePath);
+  const hasSwarmMeta = Boolean(task.workerSessionId || worktree || lease);
   return (
     <li>
       <button
@@ -206,6 +250,28 @@ function TaskRow({
         </span>
         <span className="live-task-title">{task.title}</span>
         {task.lastSummary && <span className="live-task-summary">{task.lastSummary}</span>}
+        {hasSwarmMeta && (
+          <span className="live-swarm-meta">
+            {task.workerSessionId && (
+              <span className="mono live-session truncate" title={task.workerSessionId}>
+                session: {task.workerSessionId}
+              </span>
+            )}
+            {worktree && (
+              <span className="mono live-worktree truncate" title={task.worktreePath ?? worktree}>
+                {worktree}
+              </span>
+            )}
+            {lease && (
+              <span
+                className={`badge lease-badge ${expired ? "lease-expired" : ""}`}
+                title={task.leaseExpiresAt ?? undefined}
+              >
+                {lease}
+              </span>
+            )}
+          </span>
+        )}
       </button>
     </li>
   );

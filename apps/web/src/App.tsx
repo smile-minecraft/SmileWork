@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, FolderKanban, MessageSquareText, Radio, type LucideIcon } from "lucide-react";
+import { BarChart3, BookOpen, FolderKanban, MessageSquareText, Radio, type LucideIcon } from "lucide-react";
 import { api, setApiActor } from "./lib/api";
 import { formatBytes } from "./lib/format";
 import type {
@@ -15,15 +15,17 @@ import { ActivityDrawer } from "./components/ActivityDrawer";
 import { CreateWorkModal } from "./components/CreateWorkModal";
 import { KnowledgeWorkspace } from "./components/KnowledgeWorkspace";
 import { LiveAgents } from "./components/LiveAgents";
+import { ScorecardWorkspace } from "./components/ScorecardWorkspace";
 import { SignalsWorkspace } from "./components/SignalsWorkspace";
 import { TopBar } from "./components/TopBar";
 import { TranscriptsWorkspace } from "./components/TranscriptsWorkspace";
 import { WorkWorkspace } from "./components/WorkWorkspace";
 
-type Section = "work" | "knowledge" | "signals" | "transcripts";
+type Section = "work" | "scorecard" | "knowledge" | "signals" | "transcripts";
 
 const SECTIONS: Array<{ id: Section; label: string; shortLabel: string; icon: LucideIcon }> = [
   { id: "work", label: "工作看板", shortLabel: "工作", icon: FolderKanban },
+  { id: "scorecard", label: "評分總覽", shortLabel: "評分", icon: BarChart3 },
   { id: "knowledge", label: "知識庫", shortLabel: "知識", icon: BookOpen },
   { id: "signals", label: "訊號佇列", shortLabel: "訊號", icon: Radio },
   { id: "transcripts", label: "對話索引", shortLabel: "對話", icon: MessageSquareText },
@@ -76,6 +78,11 @@ export function App() {
   );
   const [knowledgeTick, setKnowledgeTick] = useState(0);
   const [signalsTick, setSignalsTick] = useState(0);
+  const [scorecardTick, setScorecardTick] = useState(0);
+  const [transcriptTarget, setTranscriptTarget] = useState<{
+    sessionRef: string;
+    token: number;
+  } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const selectedProjectIdRef = useRef<string | null>(selectedProjectId);
@@ -234,8 +241,12 @@ export function App() {
       if (scopes.includes("projects")) {
         void loadProjects();
       }
-      if (scopes.includes("work") && selectedProjectIdRef.current) {
-        void loadProjectData(selectedProjectIdRef.current);
+      if (scopes.includes("work")) {
+        if (selectedProjectIdRef.current) void loadProjectData(selectedProjectIdRef.current);
+        setScorecardTick((n) => n + 1);
+      }
+      if (scopes.includes("telemetry")) {
+        setScorecardTick((n) => n + 1);
       }
       if (scopes.includes("knowledge")) {
         setKnowledgeTick((n) => n + 1);
@@ -253,6 +264,7 @@ export function App() {
     if (selectedProjectIdRef.current) void loadProjectData(selectedProjectIdRef.current);
     setKnowledgeTick((n) => n + 1);
     setSignalsTick((n) => n + 1);
+    setScorecardTick((n) => n + 1);
   }, [loadProjects, loadLiveAgents, loadProjectData]);
 
   const { state: connectionState } = useRealtime({
@@ -310,6 +322,13 @@ export function App() {
       setSection("work");
       setSelectedWorkId(workId);
     }
+    setDrawerOverlay(false);
+  };
+
+  const openTranscript = (sessionRef: string) => {
+    if (!confirmLeave()) return;
+    setTranscriptTarget((prev) => ({ sessionRef, token: (prev?.token ?? 0) + 1 }));
+    setSection("transcripts");
     setDrawerOverlay(false);
   };
 
@@ -402,6 +421,7 @@ export function App() {
               }}
               onUnsavedChange={handleUnsavedChange}
               onNotify={notify}
+              onOpenTranscript={openTranscript}
             />
           )}
 
@@ -412,6 +432,16 @@ export function App() {
                 請先在專案中執行一次 smilework project list --project . 或透過 MCP 建立工作。
               </span>
             </div>
+          )}
+
+          {section === "scorecard" && (
+            <ScorecardWorkspace
+              projectId={selectedProjectId}
+              refreshSignal={scorecardTick}
+              onOpenWork={openTask}
+              onOpenTranscript={openTranscript}
+              onNotify={notify}
+            />
           )}
 
           {section === "knowledge" && (
@@ -436,6 +466,9 @@ export function App() {
             <TranscriptsWorkspace
               projectPath={selectedProject?.rootPath ?? null}
               onNotify={notify}
+              initialSessionRef={transcriptTarget?.sessionRef ?? null}
+              initialQuery={transcriptTarget?.sessionRef ?? null}
+              initialSessionToken={transcriptTarget?.token}
             />
           )}
         </main>

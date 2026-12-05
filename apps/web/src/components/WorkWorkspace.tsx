@@ -18,6 +18,7 @@ interface WorkWorkspaceProps {
   onWorkMutated: () => void;
   onUnsavedChange: (unsaved: boolean) => void;
   onNotify: (message: string, isError?: boolean) => void;
+  onOpenTranscript?: (sessionRef: string) => void;
 }
 
 export function WorkWorkspace({
@@ -31,6 +32,7 @@ export function WorkWorkspace({
   onWorkMutated,
   onUnsavedChange,
   onNotify,
+  onOpenTranscript,
 }: WorkWorkspaceProps) {
   const [viewMode, setViewMode] = useState<"board" | "list">("board");
   const [search, setSearch] = useState("");
@@ -339,6 +341,7 @@ export function WorkWorkspace({
             onMutated={onWorkMutated}
             onUnsavedChange={onUnsavedChange}
             onNotify={onNotify}
+            onOpenTranscript={onOpenTranscript}
           />
         )}
       </div>

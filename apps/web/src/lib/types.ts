@@ -32,6 +32,12 @@ export interface LiveAgentTask {
   status: WorkStatus;
   lastActivityAt: string;
   lastSummary: string | null;
+  /** 執行這項工作的子會話；未綁定租約時為 null。 */
+  workerSessionId?: string | null;
+  /** 工作綁定的 git worktree；未綁定時為 null。 */
+  worktreePath?: string | null;
+  /** 租約到期時間；未綁定租約時為 null。 */
+  leaseExpiresAt?: string | null;
 }
 
 export interface LiveAgent {
@@ -89,6 +95,11 @@ export interface WorkItemView {
   review: WorkReview | null;
   acceptanceResults: AcceptanceResults | null;
   baseCommit: string | null;
+  completedCommit?: string | null;
+  workerSessionId?: string | null;
+  leaseExpiresAt?: string | null;
+  worktreePath?: string | null;
+  branchName?: string | null;
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -265,4 +276,114 @@ export interface TranscriptTurn {
   at: string | null;
 }
 
-export type DirtyScope = "projects" | "work" | "knowledge" | "signals";
+export type DirtyScope = "projects" | "work" | "knowledge" | "signals" | "telemetry";
+
+export type ScoreRole = "worker" | "orchestrator";
+
+export interface ScoreComponent {
+  key: string;
+  label: string;
+  weight: number;
+  value: number | null;
+}
+
+export interface ScoreDimension {
+  key: string;
+  label: string;
+  weight: number;
+  score: number | null;
+  components: ScoreComponent[];
+}
+
+export interface ScoreDrilldown {
+  workIds: string[];
+  truncated: boolean;
+}
+
+export interface ScoreSliceMetrics {
+  linkedWorkCount: number | null;
+  passedWorkCount: number | null;
+  totalUncachedInputTokens: number | null;
+  avgUncachedInputTokensPerPassedWork: number | null;
+  delegatedClosedCount: number | null;
+  leftOpenWorkCount: number | null;
+  completedWorkCount: number | null;
+  planCostRaw: number | null;
+  planCostMedian: number | null;
+}
+
+export interface ScoreSlice {
+  key: string;
+  labels: Record<string, string | null>;
+  sampleSize: number;
+  lowSample: boolean;
+  score: number | null;
+  dimensions: ScoreDimension[];
+  metrics: ScoreSliceMetrics;
+  drilldown: ScoreDrilldown;
+}
+
+export interface ScoreReport {
+  role: ScoreRole;
+  generatedAt: string;
+  groupBy: string[];
+  filters: {
+    since: string | null;
+    projectId: string | null;
+    comparePrefix: [string, string] | null;
+  };
+  slices: ScoreSlice[];
+  planCostMedian: number | null;
+}
+
+/** `GET /api/telemetry/runs` 的單筆執行紀錄；欄位與後端 camelCase 回應一致。 */
+export interface TelemetryRunSummary {
+  runId: string;
+  sessionId: string;
+  projectId: string | null;
+  workId: string | null;
+  projectRoot: string | null;
+  worktreePath: string | null;
+  branchName: string | null;
+  harness: string;
+  harnessVersion: string | null;
+  model: string;
+  profile: string | null;
+  promptPrefixHash: string | null;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  stopReason: string;
+  steps: number;
+  maxSteps: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  uncachedInputTokens: number;
+  prefixDriftCount: number;
+  brokerCacheHits: number;
+  brokerCacheMisses: number;
+  codemodeSearchCalls: number;
+  codemodeExecCalls: number;
+  codemodeHostCalls: number;
+  preflightRejects: number;
+  sandboxOomKills: number;
+  sandboxTimeouts: number;
+  outputSpillCount: number;
+  policyDenies: number;
+  loopBreakerTrips: number;
+  compactionCount: number;
+  execQueueWaitMs: number;
+  ramThrottleMs: number;
+  rawJson: string | null;
+  ingestedAt: string;
+  completedCommit: string | null;
+  workTitle: string | null;
+  workStatus: string | null;
+}
+
+export interface TelemetryRunsPayload {
+  runs: TelemetryRunSummary[];
+  completedCommit: string | null;
+}

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ArrowLeft, Search } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatRelativeTime } from "../lib/format";
@@ -7,9 +7,20 @@ import type { TranscriptHit, TranscriptTurn } from "../lib/types";
 interface TranscriptsWorkspaceProps {
   projectPath: string | null;
   onNotify: (message: string, isError?: boolean) => void;
+  /** 從 Scorecard／WorkInspector 跳轉時直接載入指定 session。 */
+  initialSessionRef?: string | null;
+  initialQuery?: string | null;
+  /** 重複跳轉到同一 session 時用來重新觸發載入。 */
+  initialSessionToken?: number;
 }
 
-export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorkspaceProps) {
+export function TranscriptsWorkspace({
+  projectPath,
+  onNotify,
+  initialSessionRef,
+  initialQuery,
+  initialSessionToken,
+}: TranscriptsWorkspaceProps) {
   const [query, setQuery] = useState("");
   const [source, setSource] = useState("");
   const [limitToProject, setLimitToProject] = useState(true);
@@ -50,7 +61,7 @@ export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorks
     }
   };
 
-  const openSession = async (sessionRef: string, fromTurn = 1, append = false) => {
+  const openSession = useCallback(async (sessionRef: string, fromTurn = 1, append = false) => {
     setLoadingSession(true);
     try {
       const res = await api.readTranscriptSession(sessionRef, fromTurn, 15);
@@ -67,7 +78,16 @@ export function TranscriptsWorkspace({ projectPath, onNotify }: TranscriptsWorks
     } finally {
       setLoadingSession(false);
     }
-  };
+  }, [onNotify]);
+
+  // 從其他工作區帶 session 進來時，直接讀取該對話並保留 ref 供搜尋框顯示。
+  useEffect(() => {
+    if (!initialSessionRef) return;
+    setQuery(initialQuery ?? initialSessionRef);
+    setSearchedOnce(false);
+    setHits([]);
+    void openSession(initialSessionRef);
+  }, [initialSessionRef, initialQuery, initialSessionToken, openSession]);
 
   return (
     <div className="workspace">

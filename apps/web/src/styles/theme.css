@@ -2064,6 +2064,222 @@ summary.field-label {
   color: var(--status-blocked);
 }
 
+/* Swarm Live 多路並發與租約 */
+.live-swarm-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.live-session,
+.live-worktree {
+  max-width: 100%;
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+.live-worktree::before {
+  content: "worktree ";
+}
+
+.lease-badge {
+  border-color: var(--border-hairline);
+  color: var(--accent-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.lease-badge.lease-expired {
+  border-color: var(--status-blocked-border);
+  background: var(--status-blocked-bg);
+  color: var(--status-blocked);
+  font-weight: 700;
+}
+
+/* Scorecard 雙視角 */
+.scorecard-toolbar {
+  align-items: flex-start;
+}
+
+.scorecard-filters {
+  display: grid;
+  flex: 1 1 100%;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 14px;
+  width: 100%;
+}
+
+.score-group-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-height: var(--control);
+  align-items: center;
+}
+
+.score-compare-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--status-review);
+}
+
+.scorecard-body {
+  min-height: 0;
+  padding: 14px 16px 24px;
+  overflow-y: auto;
+}
+
+.scorecard-summary {
+  margin-bottom: 10px;
+}
+
+.score-slices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 10px;
+}
+
+.score-slice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  text-align: left;
+}
+
+.score-slice.selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.score-slice-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 9px;
+  min-width: 0;
+}
+
+.score-slice-label {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.score-value {
+  color: var(--accent-ink);
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.score-low-sample {
+  border-color: var(--status-review-border);
+  background: var(--status-review-bg);
+  color: var(--status-review);
+}
+
+.score-dimensions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+}
+
+.score-dimension {
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+}
+
+.score-cost {
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.score-drilldown {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-canvas);
+}
+
+.score-work-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.score-work-list li {
+  min-width: 0;
+}
+
+.score-work-list .list-item-btn {
+  font-size: 11.5px;
+}
+
+.telemetry-panel {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.telemetry-panel-head,
+.telemetry-run-grid,
+.work-telemetry-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+
+.telemetry-runs,
+.work-telemetry-runs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.telemetry-run,
+.work-telemetry-run {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+/* WorkInspector 內的執行遙測 */
+.work-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-lg);
+  background: var(--accent-soft);
+}
+
+.work-telemetry .evidence-card {
+  background: var(--bg-surface);
+}
+
 /* Hover only where a pointer really hovers, so taps never leave a stuck state */
 @media (hover: hover) {
   .btn:hover:not(:disabled) {
