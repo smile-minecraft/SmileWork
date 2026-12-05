@@ -13,6 +13,12 @@ export interface LiveAgentTask {
   status: WorkStatus;
   lastActivityAt: string;
   lastSummary: string | null;
+  /** 執行這項工作的子會話；未綁定租約時為 null。 */
+  workerSessionId?: string | null;
+  /** 工作綁定的 git worktree；未綁定時為 null。 */
+  worktreePath?: string | null;
+  /** 租約到期時間；未綁定租約時為 null。 */
+  leaseExpiresAt?: string | null;
 }
 
 export interface LiveAgent {
@@ -38,6 +44,9 @@ interface ActivityRow {
   status: WorkStatus;
   project_id: string;
   root_path: string;
+  worker_session_id: string | null;
+  worktree_path: string | null;
+  lease_expires_at: string | null;
 }
 
 export function projectDisplayName(rootPath: string, projectId: string): string {
@@ -53,7 +62,8 @@ export function buildLiveAgents(db: Database, nowMs: number): LiveAgentsSnapshot
   const rows = db
     .query<ActivityRow, [string, string, string]>(
       `SELECT TRIM(a.actor) AS actor, a.actor_model, a.at, a.summary,
-              w.work_id, w.title, w.status, w.project_id, p.root_path
+              w.work_id, w.title, w.status, w.project_id, p.root_path,
+              w.worker_session_id, w.worktree_path, w.lease_expires_at
        FROM (
          SELECT updated_by AS actor, updated_by_model AS actor_model, updated_at AS at,
                 NULL AS summary, work_id
@@ -98,6 +108,9 @@ export function buildLiveAgents(db: Database, nowMs: number): LiveAgentsSnapshot
         status: row.status,
         lastActivityAt: row.at,
         lastSummary: row.summary,
+        workerSessionId: row.worker_session_id,
+        worktreePath: row.worktree_path,
+        leaseExpiresAt: row.lease_expires_at,
       };
       tasks.set(key, created);
       agent.tasks.push(created);

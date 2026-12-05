@@ -1,10 +1,12 @@
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import type { Database } from "bun:sqlite";
 import type { ServerWebSocket } from "bun";
+import { resolveWorkbeeDataDir } from "../../../src/shared/paths.ts";
 import { parseStoredObject } from "../../../src/shared/stored-json.ts";
+import { ingestTelemetry } from "../../../src/telemetry/index.ts";
 import { buildLiveAgents, nextExpiryMs, type LiveAgentsSnapshot } from "./agents.ts";
 
-export type DirtyScope = "projects" | "work" | "knowledge" | "signals";
+export type DirtyScope = "projects" | "work" | "knowledge" | "signals" | "telemetry";
 
 export interface EventFeedItem {
   eventId: string;
@@ -81,11 +83,22 @@ export interface RealtimeHubOptions {
   now: () => number;
   pollIntervalMs?: number;
   debounceMs?: number;
+  /** 解析 WorkBee 資料目錄用的環境變數；省略時以 watchDir 覆寫 SMILEWORK_HOME。 */
+  env?: NodeJS.ProcessEnv;
+  /** 直接指定 WorkBee 資料目錄，跳過四層解析；主要供測試與自訂部署使用。 */
+  telemetryDataDir?: string;
+  /** 遙測檔輪詢間隔；預設與 SQLite 輪詢同節奏，純檔案監聽漏掉的遠端寫入靠它補底。 */
+  telemetryPollIntervalMs?: number;
 }
+
+const TELEMETRY_FILE = "telemetry.jsonl";
 
 /**
  * 監聽 SmileWork SQLite WAL 變更並透過原生 Bun WebSocket 推播事件與髒區通知。
  * 只有在有 WebSocket 連線時才會啟動 fs.watch 與輕量游標檢查，所有客戶端斷線即自動停止。
+ *
+ * 連線期間也會增量匯入 WorkBee 的 `telemetry.jsonl`；資料目錄不存在（外接碟未掛載）時
+ * 只跳過，不建立目錄、不拋錯，匯入到新資料列時推播 `telemetry` 髒區。
  */
 export class RealtimeHub {
   private readonly getDb: () => Database;
@@ -93,11 +106,18 @@ export class RealtimeHub {
   private readonly now: () => number;
   private readonly pollIntervalMs: number;
   private readonly debounceMs: number;
+  private readonly envOverride: NodeJS.ProcessEnv | undefined;
+  private readonly configuredTelemetryDataDir: string | null;
+  private readonly telemetryPollIntervalMs: number;
   private readonly clients = new Set<ServerWebSocket<WsClientData>>();
 
   private fsWatcher: FSWatcher | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private telemetryDir: string | null = null;
+  private telemetryWatcher: FSWatcher | null = null;
+  private telemetryTimer: ReturnType<typeof setInterval> | null = null;
+  private telemetryDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastWatermark: SnapshotWatermark | null = null;
   private lastSequenceByProject = new Map<string, number>();
   private liveAgents: { signature: string; expiresAt: number | null } | null = null;
@@ -108,6 +128,16 @@ export class RealtimeHub {
     this.now = options.now;
     this.pollIntervalMs = options.pollIntervalMs ?? 800;
     this.debounceMs = options.debounceMs ?? 120;
+    this.envOverride = options.env;
+    this.configuredTelemetryDataDir = options.telemetryDataDir ?? null;
+    // 遙測是慢速來源，輪詢節奏比 SQLite WAL 檢查放寬；fs.watch 命中時仍會即時補匯。
+    this.telemetryPollIntervalMs =
+      options.telemetryPollIntervalMs ?? this.pollIntervalMs * 3;
+  }
+
+  /** 設定檔與 WorkBee 資料目錄都以實際監聽的 SMILEWORK_HOME 為準，不依賴啟動時的工作目錄。 */
+  private resolveEnv(): NodeJS.ProcessEnv {
+    return this.envOverride ?? { ...process.env, SMILEWORK_HOME: this.watchDir };
   }
 
   get clientCount(): number {
@@ -115,7 +145,12 @@ export class RealtimeHub {
   }
 
   get isWatching(): boolean {
-    return this.pollTimer !== null || this.fsWatcher !== null;
+    return (
+      this.pollTimer !== null ||
+      this.fsWatcher !== null ||
+      this.telemetryTimer !== null ||
+      this.telemetryWatcher !== null
+    );
   }
 
   addClient(ws: ServerWebSocket<WsClientData>): void {
@@ -186,6 +221,8 @@ export class RealtimeHub {
     this.pollTimer = setInterval(() => {
       this.checkForChanges();
     }, this.pollIntervalMs);
+
+    this.startTelemetryWatching();
   }
 
   private stopWatching(): void {
@@ -201,6 +238,98 @@ export class RealtimeHub {
       this.fsWatcher.close();
       this.fsWatcher = null;
     }
+    this.stopTelemetryWatching();
+  }
+
+  /**
+   * 開始背景匯入 WorkBee 遙測。資料目錄只解析、不建立；不存在時仍保留輪詢，
+   * 讓外接碟較晚掛載時能自動接上，但每次嘗試都只是安靜跳過。
+   */
+  private startTelemetryWatching(): void {
+    this.telemetryDir =
+      this.configuredTelemetryDataDir ?? resolveWorkbeeDataDir(this.resolveEnv());
+    this.ensureTelemetryWatcher();
+    this.telemetryTimer = setInterval(() => {
+      this.ensureTelemetryWatcher();
+      this.ingestTelemetryNow();
+    }, this.telemetryPollIntervalMs);
+    this.ingestTelemetryNow();
+  }
+
+  private stopTelemetryWatching(): void {
+    if (this.telemetryDebounceTimer) {
+      clearTimeout(this.telemetryDebounceTimer);
+      this.telemetryDebounceTimer = null;
+    }
+    if (this.telemetryTimer) {
+      clearInterval(this.telemetryTimer);
+      this.telemetryTimer = null;
+    }
+    if (this.telemetryWatcher) {
+      this.telemetryWatcher.close();
+      this.telemetryWatcher = null;
+    }
+    this.telemetryDir = null;
+  }
+
+  /** fs.watch 只是加速：目錄還不存在時不安裝，掛載後由輪詢補上。 */
+  private ensureTelemetryWatcher(): void {
+    const dir = this.telemetryDir;
+    if (dir === null) return;
+    const present = existsSync(dir);
+    if (this.telemetryWatcher !== null) {
+      if (present) return;
+      this.telemetryWatcher.close();
+      this.telemetryWatcher = null;
+      return;
+    }
+    if (!present) return;
+    try {
+      const watcher = watch(dir, (_eventType, filename) => {
+        if (filename && !filename.toString().startsWith(TELEMETRY_FILE)) return;
+        this.scheduleTelemetryIngest();
+      });
+      watcher.on("error", () => {
+        // 外接碟中途退出時關掉監聽，下一輪輪詢會重新嘗試
+        this.telemetryWatcher?.close();
+        this.telemetryWatcher = null;
+      });
+      this.telemetryWatcher = watcher;
+    } catch {
+      this.telemetryWatcher = null;
+    }
+  }
+
+  private scheduleTelemetryIngest(): void {
+    if (this.telemetryDebounceTimer) return;
+    this.telemetryDebounceTimer = setTimeout(() => {
+      this.telemetryDebounceTimer = null;
+      this.ingestTelemetryNow();
+    }, this.debounceMs);
+  }
+
+  /** 增量匯入一次；沒有新資料列時完全不推播。 */
+  private ingestTelemetryNow(): void {
+    const dir = this.telemetryDir;
+    if (dir === null || this.clients.size === 0) return;
+
+    let db: Database;
+    try {
+      db = this.getDb();
+    } catch {
+      return;
+    }
+
+    let inserted: number;
+    try {
+      inserted = ingestTelemetry({ db, env: this.resolveEnv(), dataDir: dir }).inserted;
+    } catch {
+      // 目錄或檔案在讀取期間消失（外接碟退出）時視同這一輪沒有資料
+      return;
+    }
+    if (inserted <= 0) return;
+
+    this.checkForChanges(new Set<DirtyScope>(["telemetry"]), null);
   }
 
   private scheduleCheck(): void {

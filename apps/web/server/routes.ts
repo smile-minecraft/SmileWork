@@ -44,6 +44,10 @@ import {
 } from "../../../src/shared/paths.ts";
 import { createSignal, listSignals, markSignals } from "../../../src/signal/store.ts";
 import { inspectStatus } from "../../../src/status/inspect.ts";
+import {
+  computeScores,
+  type ScoreRole,
+} from "../../../src/telemetry/index.ts";
 import { readTranscriptSession } from "../../../src/transcripts/read.ts";
 import { searchTranscripts } from "../../../src/transcripts/search.ts";
 import { TRANSCRIPT_SOURCES } from "../../../src/transcripts/types.ts";
@@ -248,6 +252,288 @@ function parseIntParam(value: string | null, fallback: number, min: number, max:
   const parsed = Number(value);
   if (!Number.isInteger(parsed)) return fallback;
   return Math.max(min, Math.min(max, parsed));
+}
+
+const RELATIVE_SINCE = /^(\d+)([dhm])$/;
+const SINCE_UNIT_MS: Readonly<Record<string, number>> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+};
+
+/**
+ * API 邊界把 `7d`／`24h`／`30m` 換成 `deps.now()` 起算的 ISO 時間，
+ * 評分引擎本身只接受 ISO，與 CLI 的分工保持一致。
+ */
+function parseScoreSince(raw: string | null, nowMs: number): string | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  const relative = RELATIVE_SINCE.exec(trimmed);
+  if (relative !== null) {
+    const amount = Number(relative[1]);
+    if (amount <= 0) {
+      throw new SmileworkError(
+        ERROR_CODES.validation,
+        `since 的時間量必須大於 0：${raw}`,
+        "請改用 7d、24h 或 30m 這種相對時間，或直接帶 ISO 時間。",
+        { since: raw },
+      );
+    }
+    const unit = relative[2] as string;
+    return new Date(nowMs - amount * (SINCE_UNIT_MS[unit] as number)).toISOString();
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isNaN(timestamp)) {
+    throw new SmileworkError(
+      ERROR_CODES.validation,
+      `since 不是可解析的時間：${raw}`,
+      "請改用 ISO 時間（例如 2026-12-01T00:00:00.000Z）或 7d／24h／30m。",
+      { since: raw },
+    );
+  }
+  return new Date(timestamp).toISOString();
+}
+
+function parseScoreRole(raw: string | null): ScoreRole {
+  const value = raw?.trim() ?? "";
+  if (value === "") {
+    throw new SmileworkError(
+      ERROR_CODES.validation,
+      "缺少 role 參數。",
+      "請指定 role=worker 或 role=orchestrator。",
+    );
+  }
+  if (value !== "worker" && value !== "orchestrator") {
+    throw new SmileworkError(
+      ERROR_CODES.validation,
+      `role 只能是 worker 或 orchestrator：${raw}`,
+      "請指定 role=worker 或 role=orchestrator。",
+      { role: raw },
+    );
+  }
+  return value;
+}
+
+function parseScoreGroupBy(raw: string | null): readonly string[] | null {
+  if (raw === null) return null;
+  const fields = raw
+    .split(",")
+    .map((field) => field.trim())
+    .filter((field) => field !== "");
+  return fields.length === 0 ? null : fields;
+}
+
+/** 同時接受 `comparePrefix=a,b` 與重複參數 `comparePrefix=a&comparePrefix=b`。 */
+function parseComparePrefix(url: URL): readonly [string, string] | null {
+  const raw = url.searchParams.getAll("comparePrefix");
+  if (raw.length === 0) return null;
+  const values = raw
+    .flatMap((entry) => entry.split(","))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== "");
+  if (values.length !== 2) {
+    throw new SmileworkError(
+      ERROR_CODES.validation,
+      "comparePrefix 必須剛好兩個非空的 promptPrefixHash。",
+      "用法：comparePrefix=<hashA>,<hashB> 或 comparePrefix=<hashA>&comparePrefix=<hashB>。",
+      { comparePrefix: raw },
+    );
+  }
+  return [values[0]!, values[1]!];
+}
+
+interface TelemetryRunRow {
+  run_id: string;
+  session_id: string;
+  project_id: string | null;
+  work_id: string | null;
+  project_root: string | null;
+  worktree_path: string | null;
+  branch_name: string | null;
+  harness: string;
+  harness_version: string | null;
+  model: string;
+  profile: string | null;
+  prompt_prefix_hash: string | null;
+  started_at: string;
+  ended_at: string;
+  duration_ms: number;
+  stop_reason: string;
+  steps: number;
+  max_steps: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  prefix_drift_count: number;
+  broker_cache_hits: number;
+  broker_cache_misses: number;
+  codemode_search_calls: number;
+  codemode_exec_calls: number;
+  codemode_host_calls: number;
+  preflight_rejects: number;
+  sandbox_oom_kills: number;
+  sandbox_timeouts: number;
+  output_spill_count: number;
+  policy_denies: number;
+  loop_breaker_trips: number;
+  compaction_count: number;
+  exec_queue_wait_ms: number;
+  ram_throttle_ms: number;
+  raw_json: string | null;
+  ingested_at: string;
+  completed_commit: string | null;
+  work_title: string | null;
+  work_status: string | null;
+}
+
+/** `run_telemetry` 一列的 API 表示；欄位一律 camelCase，成本另外算好。 */
+export interface TelemetryRunSummary {
+  runId: string;
+  sessionId: string;
+  projectId: string | null;
+  workId: string | null;
+  projectRoot: string | null;
+  worktreePath: string | null;
+  branchName: string | null;
+  harness: string;
+  harnessVersion: string | null;
+  model: string;
+  profile: string | null;
+  promptPrefixHash: string | null;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  stopReason: string;
+  steps: number;
+  maxSteps: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  uncachedInputTokens: number;
+  prefixDriftCount: number;
+  brokerCacheHits: number;
+  brokerCacheMisses: number;
+  codemodeSearchCalls: number;
+  codemodeExecCalls: number;
+  codemodeHostCalls: number;
+  preflightRejects: number;
+  sandboxOomKills: number;
+  sandboxTimeouts: number;
+  outputSpillCount: number;
+  policyDenies: number;
+  loopBreakerTrips: number;
+  compactionCount: number;
+  execQueueWaitMs: number;
+  ramThrottleMs: number;
+  rawJson: string | null;
+  ingestedAt: string;
+  completedCommit: string | null;
+  workTitle: string | null;
+  workStatus: string | null;
+}
+
+function mapTelemetryRunRow(row: TelemetryRunRow): TelemetryRunSummary {
+  return {
+    runId: row.run_id,
+    sessionId: row.session_id,
+    projectId: row.project_id,
+    workId: row.work_id,
+    projectRoot: row.project_root,
+    worktreePath: row.worktree_path,
+    branchName: row.branch_name,
+    harness: row.harness,
+    harnessVersion: row.harness_version,
+    model: row.model,
+    profile: row.profile,
+    promptPrefixHash: row.prompt_prefix_hash,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    durationMs: row.duration_ms,
+    stopReason: row.stop_reason,
+    steps: row.steps,
+    maxSteps: row.max_steps,
+    inputTokens: row.input_tokens,
+    cacheReadTokens: row.cache_read_tokens,
+    cacheWriteTokens: row.cache_write_tokens,
+    outputTokens: row.output_tokens,
+    // 未命中快取的輸入 token 才是真實成本，快取讀取不算。
+    uncachedInputTokens: Math.max(row.input_tokens - row.cache_read_tokens, 0),
+    prefixDriftCount: row.prefix_drift_count,
+    brokerCacheHits: row.broker_cache_hits,
+    brokerCacheMisses: row.broker_cache_misses,
+    codemodeSearchCalls: row.codemode_search_calls,
+    codemodeExecCalls: row.codemode_exec_calls,
+    codemodeHostCalls: row.codemode_host_calls,
+    preflightRejects: row.preflight_rejects,
+    sandboxOomKills: row.sandbox_oom_kills,
+    sandboxTimeouts: row.sandbox_timeouts,
+    outputSpillCount: row.output_spill_count,
+    policyDenies: row.policy_denies,
+    loopBreakerTrips: row.loop_breaker_trips,
+    compactionCount: row.compaction_count,
+    execQueueWaitMs: row.exec_queue_wait_ms,
+    ramThrottleMs: row.ram_throttle_ms,
+    rawJson: row.raw_json,
+    ingestedAt: row.ingested_at,
+    completedCommit: row.completed_commit,
+    workTitle: row.work_title,
+    workStatus: row.work_status,
+  };
+}
+
+function readTelemetryRuns(
+  db: Database,
+  options: { workId?: string; projectId?: string; limit: number },
+): { runs: TelemetryRunSummary[]; completedCommit: string | null } {
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (options.workId) {
+    clauses.push("r.work_id = ?");
+    params.push(options.workId);
+  }
+  if (options.projectId) {
+    clauses.push("r.project_id = ?");
+    params.push(options.projectId);
+  }
+  params.push(options.limit);
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = db
+    .query<TelemetryRunRow, Array<string | number>>(
+      `SELECT r.run_id, r.session_id, r.project_id, r.work_id, r.project_root, r.worktree_path,
+              r.branch_name, r.harness, r.harness_version, r.model, r.profile, r.prompt_prefix_hash,
+              r.started_at, r.ended_at, r.duration_ms, r.stop_reason, r.steps, r.max_steps,
+              r.input_tokens, r.cache_read_tokens, r.cache_write_tokens, r.output_tokens,
+              r.prefix_drift_count, r.broker_cache_hits, r.broker_cache_misses,
+              r.codemode_search_calls, r.codemode_exec_calls, r.codemode_host_calls,
+              r.preflight_rejects, r.sandbox_oom_kills, r.sandbox_timeouts, r.output_spill_count,
+              r.policy_denies, r.loop_breaker_trips, r.compaction_count, r.exec_queue_wait_ms,
+              r.ram_throttle_ms, r.raw_json, r.ingested_at,
+              w.completed_commit AS completed_commit, w.title AS work_title, w.status AS work_status
+       FROM run_telemetry AS r
+       LEFT JOIN work_items AS w ON w.work_id = r.work_id
+       ${where}
+       ORDER BY r.ended_at DESC, r.ingested_at DESC
+       LIMIT ?`,
+    )
+    .all(...params);
+
+  // 沒有 run 但工作已結案時，仍要能顯示結案 commit。
+  let completedCommit: string | null = null;
+  if (options.workId) {
+    const work = db
+      .query<{ completed_commit: string | null }, [string]>(
+        "SELECT completed_commit FROM work_items WHERE work_id = ?",
+      )
+      .get(options.workId);
+    completedCommit = work?.completed_commit ?? null;
+  }
+
+  return { runs: rows.map(mapTelemetryRunRow), completedCommit };
 }
 
 function readProjectEvents(
@@ -577,6 +863,26 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
 
     if (method === "GET" && pathname === "/api/agents/live") {
       return jsonResponse({ ok: true, data: buildLiveAgents(deps.db(), deps.now()) });
+    }
+
+    if (method === "GET" && pathname === "/api/scores") {
+      const role = parseScoreRole(url.searchParams.get("role"));
+      const projectId = url.searchParams.get("projectId")?.trim() || null;
+      const since = parseScoreSince(url.searchParams.get("since"), deps.now());
+      const groupBy = parseScoreGroupBy(url.searchParams.get("groupBy"));
+      const comparePrefix = parseComparePrefix(url);
+      const db = deps.db();
+      if (projectId) projectContextFor(db, projectId);
+      const report = computeScores(db, { role, projectId, since, groupBy, comparePrefix });
+      return jsonResponse({ ok: true, data: report });
+    }
+
+    if (method === "GET" && pathname === "/api/telemetry/runs") {
+      const workId = url.searchParams.get("workId")?.trim() || undefined;
+      const projectId = url.searchParams.get("projectId")?.trim() || undefined;
+      const limit = parseIntParam(url.searchParams.get("limit"), 50, 1, 200);
+      const data = readTelemetryRuns(deps.db(), { workId, projectId, limit });
+      return jsonResponse({ ok: true, data });
     }
 
     // /api/projects/:projectId/events
