@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { realpathSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { withImmediateTransaction } from "../db/transaction.ts";
 import type { Actor } from "../domain/actor.ts";
 import type {
@@ -14,6 +16,7 @@ import type {
   WorkType,
 } from "../domain/work.ts";
 import { newId, sha256Hex } from "../shared/hash.ts";
+import { SmileworkError } from "../shared/errors.ts";
 import { fail, ok, type ToolResult } from "../shared/result.ts";
 import {
   parseStoredJson,
@@ -24,7 +27,7 @@ import {
 import { nowIso } from "../shared/time.ts";
 import { collectWorkspaceChanges } from "../verify/diff-hygiene.ts";
 import { loadVerificationContracts, requestedRunnerArgs } from "../verify/contracts.ts";
-import { captureGitWorkspaceState } from "../verify/git-state.ts";
+import { captureGitWorkspaceState, readGitHead } from "../verify/git-state.ts";
 import { loadWorkContinuity } from "./continuity.ts";
 import {
   contractOverrideRecord,
@@ -85,6 +88,9 @@ interface WorkRow {
   review: string | null;
   reviewed_version: number | null;
   acceptance_results: string | null;
+  base_commit: string | null;
+  worktree_path: string | null;
+  completed_commit: string | null;
   version: number;
   created_at: string;
   updated_at: string;
@@ -198,6 +204,8 @@ function mapWorkRow(row: WorkRow): WorkItem {
     maxVerifyAttempts: row.max_verify_attempts,
     review: parseReview(row.review, row.reviewed_version, row.work_id),
     acceptanceResults: parseAcceptanceResults(row.acceptance_results, row.work_id),
+    worktreePath: row.worktree_path,
+    completedCommit: row.completed_commit,
     version: row.version,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -304,6 +312,40 @@ export function captureWorkspaceSnapshot(
       changesError: error instanceof Error ? error.message : String(error),
       contracts,
     };
+  }
+}
+
+export interface WorkRootOptions {
+  /** 呼叫端解析出的專案根目錄；工作沒有綁定 worktree 時直接使用。 */
+  projectRoot: string;
+  /** 工作綁定的 worktree_path；null／空白表示未綁定。 */
+  worktreePath: string | null;
+}
+
+function worktreeUnavailable(path: string): SmileworkError {
+  return new SmileworkError(
+    "INVALID_CWD",
+    `工作綁定的 worktree 不存在或磁碟未掛載：${path}`,
+    "確認外接磁碟已掛載且 worktree 路徑正確；必要時用 work_update 重新綁定 worktreePath，或設為 null 解除綁定。",
+    { worktreePath: path },
+  );
+}
+
+/**
+ * 決定驗證、送審與結案共同的目標根目錄。
+ * 未綁定 worktree 時完全沿用呼叫端的專案根目錄；已綁定時一律以該 worktree 為根，
+ * 路徑不存在（例如外接碟未掛載）就 fail-closed，不退回主 repo。
+ */
+export function resolveWorkRoot(options: WorkRootOptions): string {
+  const bound = options.worktreePath?.trim();
+  if (!bound) return options.projectRoot;
+
+  try {
+    const root = realpathSync(resolve(bound));
+    if (!statSync(root).isDirectory()) throw new Error("not a directory");
+    return root;
+  } catch {
+    throw worktreeUnavailable(bound);
   }
 }
 
@@ -489,7 +531,7 @@ function completeWorkInTransaction(
   actor: Actor,
   input: CompleteWorkInput,
   options: CompleteWorkOptions,
-  prepared: WorkspaceSnapshot | null,
+  prepared: CompletionPreparation | null,
 ): ToolResult {
   const requestHash = input.idempotencyKey
     ? sha256Hex(canonicalJson({ ...input, idempotencyKey: undefined }))
@@ -504,17 +546,25 @@ function completeWorkInTransaction(
   if (!work) return workNotFound(input.id);
   if (work.version !== input.expectedVersion) return versionConflict(work);
 
-  let workspace: WorkspaceSnapshot | null = prepared;
-  if (
-    workspace === null &&
-    options.projectRoot !== undefined &&
-    needsCompletionWorkspace(work, options.projectRoot)
-  ) {
-    workspace = captureWorkspaceSnapshot(
-      options.projectRoot,
-      loadBaseCommit(db, projectId, work.workId),
-    );
+  // 結案閘門與 completed_commit 都對準工作綁定的 worktree；路徑不存在時在這裡 fail closed。
+  const workRoot =
+    options.projectRoot === undefined
+      ? undefined
+      : resolveWorkRoot({
+          projectRoot: options.projectRoot,
+          worktreePath: work.worktreePath ?? null,
+        });
+
+  let workspace: WorkspaceSnapshot | null = prepared?.workspace ?? null;
+  if (workspace === null && workRoot !== undefined && needsCompletionWorkspace(work, workRoot)) {
+    workspace = captureWorkspaceSnapshot(workRoot, loadBaseCommit(db, projectId, work.workId));
   }
+  const completedCommit =
+    prepared !== null
+      ? prepared.completedCommit
+      : workRoot === undefined
+        ? null
+        : readGitHead(workRoot);
 
   const evidenceReferences = loadEvidenceReferences(db, projectId, work.workId);
   const rulings = loadWorkContinuity(db, projectId, work.workId).rulings;
@@ -558,11 +608,13 @@ function completeWorkInTransaction(
     .query(
       `UPDATE work_items
        SET status = 'done', resolution = 'completed', acceptance_results = ?,
+           completed_commit = ?,
            version = ?, updated_at = ?, updated_by = ?, updated_by_model = ?
        WHERE work_id = ? AND project_id = ? AND version = ?`,
     )
     .run(
       acceptanceResults ? JSON.stringify(acceptanceResults) : null,
+      completedCommit,
       newVersion,
       completedAt,
       actor.name,
@@ -591,6 +643,7 @@ function completeWorkInTransaction(
   const details: Record<string, unknown> = acceptanceResults ? { acceptanceResults } : {};
   const note = input.note?.trim();
   if (note) details.note = note;
+  if (completedCommit !== null) details.completedCommit = completedCommit;
 
   insertEvent(db, projectId, {
     kind: "status_changed",
@@ -611,6 +664,7 @@ function completeWorkInTransaction(
     resolution: "completed",
     version: newVersion,
     acceptanceResults,
+    completedCommit,
     handoff: continuity.handoff,
     rulings: continuity.rulings,
     completedAt,
@@ -644,31 +698,56 @@ function needsCompletionWorkspace(
   return !contracts.ok || contracts.contracts.length > 0;
 }
 
-function prepareCompletionWorkspace(
+/** 結案要在交易外先備好的工作區事實：閘門快照與要寫入的 HEAD。 */
+interface CompletionPreparation {
+  workspace: WorkspaceSnapshot | null;
+  /** 目標工作區當下的 HEAD；非 git 目錄或讀不到時為 null。 */
+  completedCommit: string | null;
+}
+
+/**
+ * 交易外準備結案需要的工作區事實。綁定 worktree 的工作一律對準該 worktree，
+ * 路徑不存在時 resolveWorkRoot 會丟出 INVALID_CWD，讓結案 fail closed。
+ */
+function prepareCompletion(
   db: Database,
   projectId: string,
   input: CompleteWorkInput,
   options: CompleteWorkOptions,
-): WorkspaceSnapshot | null {
+): CompletionPreparation | null {
   if (options.projectRoot === undefined || db.inTransaction) return null;
   const row = db
     .query<
-      { risk: string | null; require_repro: number; base_commit: string | null; version: number },
+      {
+        risk: string | null;
+        require_repro: number;
+        base_commit: string | null;
+        worktree_path: string | null;
+        version: number;
+      },
       [string, string]
     >(
-      `SELECT risk, require_repro, base_commit, version
+      `SELECT risk, require_repro, base_commit, worktree_path, version
        FROM work_items WHERE work_id = ? AND project_id = ?`,
     )
     .get(input.id, projectId);
   if (!row || row.version !== input.expectedVersion) return null;
+
+  const workRoot = resolveWorkRoot({
+    projectRoot: options.projectRoot,
+    worktreePath: row.worktree_path,
+  });
   const work = { risk: row.risk as RiskLevel | null, requireRepro: row.require_repro === 1 };
-  if (!needsCompletionWorkspace(work, options.projectRoot)) return null;
-  return captureWorkspaceSnapshot(options.projectRoot, row.base_commit);
+  const workspace = needsCompletionWorkspace(work, workRoot)
+    ? captureWorkspaceSnapshot(workRoot, row.base_commit)
+    : null;
+  return { workspace, completedCommit: readGitHead(workRoot) };
 }
 
 /**
  * 結案：所有閘門通過後才把工作標成 done，並在同一筆交易寫入事件與冪等紀錄。
- * 工作區快照先在交易外擷取；baseCommit 由帶版本檢查的 work_update 管理，交易內會再確認工作版本。
+ * 工作區快照與 HEAD 先在交易外取得；baseCommit 由帶版本檢查的 work_update 管理，
+ * 交易內會再確認工作版本。
  */
 export function completeWork(
   db: Database,
@@ -677,7 +756,7 @@ export function completeWork(
   input: CompleteWorkInput,
   options: CompleteWorkOptions = {},
 ): ToolResult {
-  const prepared = prepareCompletionWorkspace(db, projectId, input, options);
+  const prepared = prepareCompletion(db, projectId, input, options);
   return withImmediateTransaction(db, () =>
     completeWorkInTransaction(db, projectId, actor, input, options, prepared),
   );
