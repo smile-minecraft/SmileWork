@@ -303,4 +303,381 @@ describe("SmileWork Web UI REST API", () => {
     };
     expect(markedJson.data.signals[0]?.status).toBe("consumed");
   });
+
+  function insertWorkRow(input: {
+    workId: string;
+    status: string;
+    resolution?: string | null;
+    owner?: string;
+    createdBy?: string;
+    completedCommit?: string | null;
+    createdAt?: string;
+  }) {
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    app.db()
+      .query(
+        `INSERT INTO work_items (
+           work_id, project_id, kind, title, status, resolution, owner, priority, risk,
+           version, created_at, updated_at, created_by, updated_by, completed_commit
+         ) VALUES (?, ?, 'task', ?, ?, ?, ?, 'normal', 'low', 1, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.workId,
+        projectId,
+        `工作 ${input.workId}`,
+        input.status,
+        input.resolution ?? null,
+        input.owner ?? "opencode",
+        createdAt,
+        createdAt,
+        input.createdBy ?? "claude",
+        input.owner ?? "opencode",
+        input.completedCommit ?? null,
+      );
+  }
+
+  function insertRunRow(input: {
+    runId: string;
+    workId: string;
+    model?: string;
+    profile?: string | null;
+    promptPrefixHash?: string | null;
+    endedAt?: string;
+    stopReason?: string;
+    inputTokens?: number;
+    cacheReadTokens?: number;
+    steps?: number;
+    maxSteps?: number;
+  }) {
+    const endedAt = input.endedAt ?? new Date().toISOString();
+    const startedAt = new Date(Date.parse(endedAt) - 60_000).toISOString();
+    app.db()
+      .query(
+        `INSERT INTO run_telemetry (
+           run_id, session_id, project_id, work_id, harness, model, profile, prompt_prefix_hash,
+           started_at, ended_at, duration_ms, stop_reason, steps, max_steps,
+           input_tokens, cache_read_tokens, ingested_at
+         ) VALUES (?, 'session-1', ?, ?, 'workbee', ?, ?, ?, ?, ?, 60000, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        projectId,
+        input.workId,
+        input.model ?? "model-a",
+        input.profile ?? "editor",
+        input.promptPrefixHash ?? null,
+        startedAt,
+        endedAt,
+        input.stopReason ?? "completed",
+        input.steps ?? 4,
+        input.maxSteps ?? 16,
+        input.inputTokens ?? 1000,
+        input.cacheReadTokens ?? 400,
+        endedAt,
+      );
+  }
+
+  test("GET /api/scores 回傳 worker 雙視角分數、樣本數、單位成本與下鑽明細", async () => {
+    insertWorkRow({ workId: "w-score-pass", status: "done", resolution: "completed" });
+    insertWorkRow({ workId: "w-score-fail", status: "done", resolution: "completed" });
+
+    // w-score-fail 有一筆失敗的 server 證據，因此不算一次通過。
+    app.db()
+      .query(
+        `INSERT INTO evidence (
+           evidence_id, project_id, work_id, kind, actor, summary, command,
+           server_issued, exit_code, created_at
+         ) VALUES ('ev-fail', ?, 'w-score-fail', 'command', 'server', 'verify_run 失敗', 'bun test', 1, 1, ?)`,
+      )
+      .run(projectId, new Date().toISOString());
+
+    const nowMs = Date.now();
+    const recent = new Date(nowMs - 60 * 60_000).toISOString();
+    for (let index = 0; index < 5; index += 1) {
+      insertRunRow({
+        runId: `run-a-${index}`,
+        workId: "w-score-pass",
+        model: "model-a",
+        endedAt: recent,
+      });
+    }
+    insertRunRow({ runId: "run-b-0", workId: "w-score-fail", model: "model-b", endedAt: recent });
+    insertRunRow({ runId: "run-b-1", workId: "w-score-fail", model: "model-b", endedAt: recent });
+    // since=7d 必須排除這筆遠古資料，樣本數才不會被墊高。
+    insertRunRow({
+      runId: "run-old",
+      workId: "w-score-pass",
+      model: "model-a",
+      endedAt: "2020-01-01T00:00:00.000Z",
+    });
+
+    const res = await fetch(
+      `${app.url}/api/scores?role=worker&projectId=${projectId}&groupBy=model&since=7d`,
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      ok: boolean;
+      data: {
+        role: string;
+        groupBy: string[];
+        generatedAt: string;
+        filters: { since: string | null; projectId: string | null; comparePrefix: unknown };
+        slices: Array<{
+          key: string;
+          labels: Record<string, string | null>;
+          sampleSize: number;
+          lowSample: boolean;
+          score: number | null;
+          dimensions: Array<{ key: string; score: number | null }>;
+          metrics: {
+            linkedWorkCount: number | null;
+            passedWorkCount: number | null;
+            totalUncachedInputTokens: number | null;
+            avgUncachedInputTokensPerPassedWork: number | null;
+          };
+          drilldown: { workIds: string[]; truncated: boolean };
+        }>;
+      };
+    };
+    expect(json.ok).toBe(true);
+    expect(json.data.role).toBe("worker");
+    expect(json.data.groupBy).toEqual(["model"]);
+    expect(json.data.filters.projectId).toBe(projectId);
+    expect(json.data.filters.comparePrefix).toBeNull();
+    const sinceMs = Date.parse(json.data.filters.since ?? "");
+    expect(Number.isNaN(sinceMs)).toBe(false);
+    expect(Math.abs(nowMs - 7 * 86_400_000 - sinceMs)).toBeLessThan(60_000);
+
+    const sliceA = json.data.slices.find((slice) => slice.labels.model === "model-a");
+    expect(sliceA).toBeDefined();
+    expect(sliceA!.sampleSize).toBe(5);
+    expect(sliceA!.lowSample).toBe(false);
+    // 5 筆 run、每筆 input 1000 / cache 400；一次通過 1 個工作。
+    expect(sliceA!.metrics.totalUncachedInputTokens).toBe(3000);
+    expect(sliceA!.metrics.avgUncachedInputTokensPerPassedWork).toBe(3000);
+    expect(sliceA!.metrics.linkedWorkCount).toBe(1);
+    expect(sliceA!.metrics.passedWorkCount).toBe(1);
+    expect(sliceA!.dimensions.map((dimension) => dimension.key)).toEqual([
+      "outcome",
+      "contextCache",
+      "execution",
+    ]);
+    // Outcome 100、Context 64、Execution 100，權重 0.5／0.3／0.2。
+    expect(sliceA!.score).toBe(89.2);
+    expect(sliceA!.drilldown.workIds).toEqual([]);
+
+    const sliceB = json.data.slices.find((slice) => slice.labels.model === "model-b");
+    expect(sliceB).toBeDefined();
+    expect(sliceB!.sampleSize).toBe(2);
+    expect(sliceB!.lowSample).toBe(true);
+    expect(sliceB!.metrics.passedWorkCount).toBe(0);
+    // 有失敗證據的工作一定要出現在下鑽清單。
+    expect(sliceB!.drilldown.workIds).toEqual(["w-score-fail"]);
+    // Outcome 30、Context 64、Execution 100，權重 0.5／0.3／0.2。
+    expect(sliceB!.score).toBe(54.2);
+  });
+
+  test("GET /api/scores 支援 orchestrator 視角與預設分組", async () => {
+    insertWorkRow({ workId: "w-o1", status: "done", resolution: "completed", owner: "agy-1" });
+    insertWorkRow({ workId: "w-o2", status: "review", owner: "agy-1" });
+    insertWorkRow({ workId: "w-o3", status: "open", owner: "claude" });
+    insertWorkRow({
+      workId: "w-o4",
+      status: "cancelled",
+      resolution: "abandoned",
+      owner: "claude",
+      createdBy: "agy-2",
+    });
+    insertWorkRow({ workId: "w-o5", status: "in_progress", owner: "claude", createdBy: "agy-2" });
+
+    const res = await fetch(`${app.url}/api/scores?role=orchestrator&projectId=${projectId}`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      ok: boolean;
+      data: {
+        role: string;
+        groupBy: string[];
+        planCostMedian: number | null;
+        slices: Array<{
+          labels: Record<string, string | null>;
+          sampleSize: number;
+          score: number | null;
+          dimensions: Array<{ key: string; score: number | null }>;
+          metrics: { planCostRaw: number | null; completedWorkCount: number | null };
+          drilldown: { workIds: string[] };
+        }>;
+      };
+    };
+    expect(json.data.role).toBe("orchestrator");
+    expect(json.data.groupBy).toEqual(["createdBy"]);
+    expect(json.data.slices.map((slice) => slice.labels.createdBy)).toEqual(["agy-2", "claude"]);
+
+    const claudeSlice = json.data.slices.find((slice) => slice.labels.createdBy === "claude")!;
+    expect(claudeSlice.sampleSize).toBe(3);
+    expect(claudeSlice.dimensions.map((dimension) => dimension.key)).toEqual([
+      "delegationYield",
+      "specStability",
+      "scopeHygiene",
+      "planCostEfficiency",
+    ]);
+    // 1 個已結案子工作、0 個未 passing、0 個範圍例外，四個維度都滿分。
+    expect(claudeSlice.score).toBe(100);
+    expect(claudeSlice.metrics.completedWorkCount).toBe(1);
+    expect(claudeSlice.metrics.planCostRaw).toBe(0);
+
+    const agySlice = json.data.slices.find((slice) => slice.labels.createdBy === "agy-2")!;
+    expect(agySlice.sampleSize).toBe(2);
+    // 沒有 completed 子工作時 Plan Cost 為 null，總分只在剩下三個維度重新正規化。
+    expect(agySlice.metrics.planCostRaw).toBeNull();
+    expect(agySlice.score).toBe(52.9);
+
+    expect(json.data.planCostMedian).toBe(0);
+  });
+
+  test("GET /api/scores 支援 comparePrefix 兩種寫法並拒絕非法參數", async () => {
+    insertWorkRow({ workId: "w-p1", status: "done", resolution: "completed" });
+    for (let index = 0; index < 3; index += 1) {
+      insertRunRow({
+        runId: `run-p1-${index}`,
+        workId: "w-p1",
+        promptPrefixHash: "hash-a",
+      });
+      insertRunRow({
+        runId: `run-p2-${index}`,
+        workId: "w-p1",
+        promptPrefixHash: "hash-b",
+      });
+    }
+    insertRunRow({ runId: "run-p3", workId: "w-p1", promptPrefixHash: "hash-c" });
+
+    for (const query of [
+      "comparePrefix=hash-a,hash-b",
+      "comparePrefix=hash-a&comparePrefix=hash-b",
+    ]) {
+      const res = await fetch(`${app.url}/api/scores?role=worker&${query}`);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        data: {
+          groupBy: string[];
+          filters: { comparePrefix: [string, string] | null };
+          slices: Array<{ labels: Record<string, string | null>; sampleSize: number }>;
+        };
+      };
+      expect(json.data.groupBy).toEqual(["promptPrefixHash"]);
+      expect(json.data.filters.comparePrefix).toEqual(["hash-a", "hash-b"]);
+      // 只回兩個前綴的切片，且照 A/B 順序排列。
+      expect(json.data.slices.map((slice) => slice.labels.promptPrefixHash)).toEqual([
+        "hash-a",
+        "hash-b",
+      ]);
+      expect(json.data.slices.map((slice) => slice.sampleSize)).toEqual([3, 3]);
+    }
+
+    const cases: string[] = [
+      "",
+      "role=bogus",
+      "role=worker&since=abc",
+      "role=worker&since=0d",
+      "role=worker&groupBy=unknownField",
+      "role=worker&comparePrefix=hash-a",
+      "role=worker&comparePrefix=hash-a,hash-b,hash-c",
+      "role=orchestrator&comparePrefix=hash-a,hash-b",
+    ];
+    for (const query of cases) {
+      const res = await fetch(`${app.url}/api/scores?${query}`);
+      expect(res.status).toBe(400);
+      const json = (await res.json()) as { ok: boolean; code: string };
+      expect(json.ok).toBe(false);
+      expect(json.code).toBe("VALIDATION_ERROR");
+    }
+  });
+
+  test("GET /api/telemetry/runs 回傳執行明細與關聯的 completedCommit", async () => {
+    insertWorkRow({
+      workId: "w-tel",
+      status: "done",
+      resolution: "completed",
+      completedCommit: "abc1234",
+    });
+    insertWorkRow({ workId: "w-tel-2", status: "in_progress" });
+
+    insertRunRow({
+      runId: "run-tel-old",
+      workId: "w-tel",
+      endedAt: "2026-12-01T00:00:00.000Z",
+      inputTokens: 2000,
+      cacheReadTokens: 500,
+    });
+    insertRunRow({
+      runId: "run-tel-new",
+      workId: "w-tel",
+      endedAt: "2026-12-02T00:00:00.000Z",
+      stopReason: "max_steps",
+      steps: 16,
+      inputTokens: 1000,
+      cacheReadTokens: 1000,
+    });
+    insertRunRow({ runId: "run-tel-other", workId: "w-tel-2", endedAt: "2026-12-03T00:00:00.000Z" });
+
+    const res = await fetch(`${app.url}/api/telemetry/runs?workId=w-tel`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      ok: boolean;
+      data: {
+        completedCommit: string | null;
+        runs: Array<{
+          runId: string;
+          workId: string;
+          harness: string;
+          model: string;
+          stopReason: string;
+          steps: number;
+          maxSteps: number;
+          inputTokens: number;
+          cacheReadTokens: number;
+          uncachedInputTokens: number;
+          completedCommit: string | null;
+          workTitle: string | null;
+          workStatus: string | null;
+        }>;
+      };
+    };
+    expect(json.ok).toBe(true);
+    expect(json.data.completedCommit).toBe("abc1234");
+    // 依 ended_at DESC 排序，只回這張工單的 run。
+    expect(json.data.runs.map((run) => run.runId)).toEqual(["run-tel-new", "run-tel-old"]);
+    const [latest, older] = json.data.runs;
+    expect(latest).toMatchObject({
+      harness: "workbee",
+      model: "model-a",
+      stopReason: "max_steps",
+      steps: 16,
+      maxSteps: 16,
+      inputTokens: 1000,
+      cacheReadTokens: 1000,
+      // 全部命中快取時 uncached 必須是 0 而不是負數。
+      uncachedInputTokens: 0,
+      completedCommit: "abc1234",
+      workTitle: "工作 w-tel",
+      workStatus: "done",
+    });
+    expect(older!.uncachedInputTokens).toBe(1500);
+
+    const limited = await fetch(`${app.url}/api/telemetry/runs?projectId=${projectId}&limit=1`);
+    expect(limited.status).toBe(200);
+    const limitedJson = (await limited.json()) as {
+      data: { runs: Array<{ runId: string }>; completedCommit: string | null };
+    };
+    expect(limitedJson.data.runs.map((run) => run.runId)).toEqual(["run-tel-other"]);
+    // 沒有帶 workId 時不做 completedCommit 查詢。
+    expect(limitedJson.data.completedCommit).toBeNull();
+
+    const missing = await fetch(`${app.url}/api/telemetry/runs?workId=w-does-not-exist`);
+    expect(missing.status).toBe(200);
+    const missingJson = (await missing.json()) as {
+      data: { runs: unknown[]; completedCommit: string | null };
+    };
+    expect(missingJson.data.runs).toEqual([]);
+    expect(missingJson.data.completedCommit).toBeNull();
+  });
 });

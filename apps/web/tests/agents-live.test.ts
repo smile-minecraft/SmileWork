@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerProject } from "../../../src/project/registry.ts";
@@ -32,6 +32,7 @@ async function waitFor<T>(predicate: () => T | null | undefined, timeoutMs = 300
 
 describe("跨專案代理即時狀態", () => {
   let homeDir: string;
+  let workbeeDir: string;
   let app: RunningWebAppServer;
   let clock: number;
   let sequence: number;
@@ -39,6 +40,15 @@ describe("跨專案代理即時狀態", () => {
 
   beforeEach(() => {
     homeDir = mkdtempSync(join(tmpdir(), "smilework-ui-agents-"));
+    workbeeDir = join(homeDir, "workbee-data");
+    mkdirSync(workbeeDir, { recursive: true });
+    // Studio 的 hub 以 SMILEWORK_HOME/config.jsonc 解析 WorkBee 資料目錄；
+    // 測試寫入設定檔，確保永遠不會碰到使用者真實的外接碟。
+    writeFileSync(
+      join(homeDir, "config.jsonc"),
+      `${JSON.stringify({ workbeeDataDir: workbeeDir }, null, 2)}\n`,
+      "utf8",
+    );
     clock = NOW;
     sequence = 0;
     app = createWebAppServer({
@@ -72,7 +82,16 @@ describe("跨專案代理即時狀態", () => {
   function addWork(
     workId: string,
     projectId: string,
-    fields: { owner?: string; updatedBy?: string; model?: string; updatedAt?: string; status?: string } = {},
+    fields: {
+      owner?: string;
+      updatedBy?: string;
+      model?: string;
+      updatedAt?: string;
+      status?: string;
+      workerSessionId?: string | null;
+      worktreePath?: string | null;
+      leaseExpiresAt?: string | null;
+    } = {},
   ) {
     const updatedAt = fields.updatedAt ?? ago(600);
     const actor = fields.updatedBy ?? "opencode";
@@ -80,8 +99,9 @@ describe("跨專案代理即時狀態", () => {
       .query(
         `INSERT INTO work_items (
            work_id, project_id, kind, title, status, owner, priority, risk, version,
-           created_at, updated_at, created_by, updated_by, updated_by_model
-         ) VALUES (?, ?, 'task', ?, ?, ?, 'normal', 'low', 1, ?, ?, ?, ?, ?)`,
+           created_at, updated_at, created_by, updated_by, updated_by_model,
+           worker_session_id, worktree_path, lease_expires_at
+         ) VALUES (?, ?, 'task', ?, ?, ?, 'normal', 'low', 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         workId,
@@ -94,6 +114,9 @@ describe("跨專案代理即時狀態", () => {
         actor,
         actor,
         fields.model ?? null,
+        fields.workerSessionId ?? null,
+        fields.worktreePath ?? null,
+        fields.leaseExpiresAt ?? null,
       );
   }
 
@@ -179,6 +202,9 @@ describe("跨專案代理即時狀態", () => {
         status: "review",
         lastActivityAt: ago(3),
         lastSummary: "補上交接說明",
+        workerSessionId: null,
+        worktreePath: null,
+        leaseExpiresAt: null,
       },
       {
         projectId: "proj-a",
@@ -189,6 +215,9 @@ describe("跨專案代理即時狀態", () => {
         status: "in_progress",
         lastActivityAt: ago(12),
         lastSummary: null,
+        workerSessionId: null,
+        worktreePath: null,
+        leaseExpiresAt: null,
       },
     ]);
     expect(live.agents[0]!.tasks[0]!.lastSummary).toBe("verify_run bun test：通過");
@@ -248,6 +277,43 @@ describe("跨專案代理即時狀態", () => {
   test("沒有活躍代理時回傳空清單", async () => {
     addWork("w-old", "proj-a", { updatedAt: ago(45) });
     expect((await readLive()).agents).toEqual([]);
+  });
+
+  test("同一代理的多路併發工蜂各自回傳 workerSessionId、worktreePath 與 leaseExpiresAt", async () => {
+    addWork("w-swarm-1", "proj-a", {
+      updatedBy: "opencode",
+      updatedAt: ago(2),
+      workerSessionId: "ses-worker-a",
+      worktreePath: join(homeDir, "alpha"),
+      leaseExpiresAt: "2026-11-29T12:25:00.000Z",
+    });
+    addWork("w-swarm-2", "proj-b", {
+      updatedBy: "opencode",
+      updatedAt: ago(1),
+      workerSessionId: "ses-worker-b",
+      worktreePath: join(homeDir, "beta"),
+      leaseExpiresAt: "2026-11-29T12:05:00.000Z",
+    });
+
+    const live = await readLive();
+    expect(live.agents).toHaveLength(1);
+    const agent = live.agents[0]!;
+    expect(agent.actor).toBe("opencode");
+    expect(agent.tasks.map((task) => task.workId)).toEqual(["w-swarm-2", "w-swarm-1"]);
+    expect(
+      agent.tasks.map((task) => [
+        task.workId,
+        task.workerSessionId,
+        task.worktreePath,
+        task.leaseExpiresAt,
+      ]),
+    ).toEqual([
+      ["w-swarm-2", "ses-worker-b", join(homeDir, "beta"), "2026-11-29T12:05:00.000Z"],
+      ["w-swarm-1", "ses-worker-a", join(homeDir, "alpha"), "2026-11-29T12:25:00.000Z"],
+    ]);
+    // 30 分鐘活躍視窗仍然只依 lastActivityAt 計算，不受租約到期時間影響。
+    expect(live.windowMinutes).toBe(30);
+    expect(agent.tasks[1]!.lastActivityAt).toBe(ago(2));
   });
 
   test("訂閱 A 專案的客戶端會收到 B 專案的代理快照", async () => {
@@ -364,5 +430,123 @@ describe("跨專案代理即時狀態", () => {
     });
     expect(snap.agents[0]!.actor).toBe("agy-2");
     expect(snap.agents[0]!.tasks[0]!.status).toBe("in_progress");
+  });
+
+  function telemetryLine(runId: string, workId: string | null, endedAt: string): string {
+    return JSON.stringify({
+      runId,
+      sessionId: "wb-session-1",
+      projectId: "proj-a",
+      workId,
+      harness: "workbee",
+      model: "test-model",
+      profile: "editor",
+      startedAt: endedAt,
+      endedAt,
+      durationMs: 60_000,
+      stopReason: "completed",
+      steps: 4,
+      maxSteps: 16,
+      inputTokens: 1000,
+      cacheReadTokens: 250,
+    });
+  }
+
+  test("背景增量匯入 telemetry.jsonl 並透過 WebSocket 推播 telemetry 髒區", async () => {
+    addWork("w-tel", "proj-a", { owner: "opencode", status: "in_progress" });
+    const received = connect("proj-a");
+    await waitFor(() => latestSnapshot(received));
+
+    const telemetryPath = join(workbeeDir, "telemetry.jsonl");
+    const endedAt = new Date(Date.now() - MINUTE).toISOString();
+    writeFileSync(telemetryPath, `${telemetryLine("run-1", "w-tel", endedAt)}\n`, "utf8");
+
+    const dirty = await waitFor(() =>
+      received.find((message) => message.type === "dirty" && message.scopes?.includes("telemetry")),
+    );
+    expect(dirty.scopes).toContain("telemetry");
+    expect(
+      app
+        .db()
+        .query<{ run_id: string; work_id: string }, []>(
+          "SELECT run_id, work_id FROM run_telemetry ORDER BY run_id",
+        )
+        .all(),
+    ).toEqual([{ run_id: "run-1", work_id: "w-tel" }]);
+
+    // 追加新的一行後只補匯入新資料，不會重複推同一批。
+    appendFileSync(telemetryPath, `${telemetryLine("run-2", "w-tel", endedAt)}\n`, "utf8");
+    await waitFor(
+      () =>
+        app
+          .db()
+          .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM run_telemetry")
+          .get()?.count === 2,
+    );
+
+    // 沒有新資料列時不該再推播，避免前端無意義重抓。
+    await Bun.sleep(200);
+    expect(received.filter((message) => message.type === "dirty")).toHaveLength(2);
+  });
+
+  test("外接碟未掛載時安靜跳過遙測匯入，且不建立資料目錄", async () => {
+    const unmountedHome = join(homeDir, "unmounted-home");
+    const missingDir = join(homeDir, "unmounted-workbee");
+    mkdirSync(unmountedHome, { recursive: true });
+    writeFileSync(
+      join(unmountedHome, "config.jsonc"),
+      `${JSON.stringify({ workbeeDataDir: missingDir }, null, 2)}\n`,
+      "utf8",
+    );
+    const unmountedApp = createWebAppServer({
+      port: 0,
+      env: { ...process.env, SMILEWORK_HOME: unmountedHome },
+      pollIntervalMs: 60,
+      debounceMs: 20,
+    });
+    try {
+      const received: AgentsMessage[] = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${unmountedApp.port}/ws`);
+      ws.onmessage = (event) => received.push(JSON.parse(String(event.data)) as AgentsMessage);
+      sockets.push(ws);
+
+      await waitFor(() => received.find((message) => message.type === "connected"));
+      expect(unmountedApp.realtime.isWatching).toBe(true);
+      await Bun.sleep(300);
+
+      // 外接碟不存在時不建立目錄、不寫任何資料列，也不推播遙測髒區。
+      expect(existsSync(missingDir)).toBe(false);
+      expect(
+        unmountedApp
+          .db()
+          .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM run_telemetry")
+          .get()?.count,
+      ).toBe(0);
+      expect(received.find((message) => message.type === "dirty")).toBeUndefined();
+    } finally {
+      unmountedApp.close();
+    }
+  });
+
+  test("所有客戶端斷線後停止遙測監聽並釋放資源", async () => {
+    const received = connect("proj-a");
+    await waitFor(() => latestSnapshot(received));
+    expect(app.realtime.isWatching).toBe(true);
+
+    for (const ws of sockets.splice(0)) ws.close();
+    await waitFor(() => (app.realtime.clientCount === 0 ? true : null));
+    expect(app.realtime.isWatching).toBe(false);
+
+    // 斷線後再寫入遙測檔不該被匯入。
+    writeFileSync(
+      join(workbeeDir, "telemetry.jsonl"),
+      `${telemetryLine("run-after-close", null, new Date().toISOString())}\n`,
+      "utf8",
+    );
+    await Bun.sleep(250);
+    expect(
+      app.db().query<{ count: number }, []>("SELECT COUNT(*) AS count FROM run_telemetry").get()
+        ?.count,
+    ).toBe(0);
   });
 });
