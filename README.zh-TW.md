@@ -12,7 +12,7 @@ SmileWork 是跨代理共用的本機 MCP 伺服器。它透過 stdio 連上 Cla
 - 三種工具 profile：`worker` 12 個、`curator` 15 個、`full` 21 個。
 - 工作流程：建立、認領、送審、結案。`in_progress → review` 是中高風險工作的送審步驟，要有目前工作區上成功的 `verify_run` 證據，並通過 diff 衛生與 `scopePaths` 檢查；`work_complete` 對中高風險工作套用相同的新鮮證據與 diff 檢查，低風險維持輕量。高風險仍要有非 owner 的 `approve`。認領後其他代理需 `takeover` 或 `handoff` 才能改寫進行中的工作。工作可以記錄 `worktreePath` 與 `branchName`；離開 `open` 後驗收條件凍結，變更要用 `acceptance-change` ruling。
 - 重現鏈與熔斷：`workType: "bugfix"` 建立時預設開啟 `requireRepro`，送審與結案要有同一條指令先失敗、改過程式碼後再通過的伺服器證據；`repro-override` ruling 可豁免。`verify_run` 連續 3 次相同錯誤且期間改過檔案，或達到 `maxVerifyAttempts` 時，會把工作轉成 `blocked`。
-- 並行派遣：`work_ready` 會標出每個可開始工作與同專案進行中工作 `scopePaths` 的交集（`scopeConflicts`），`excludeConflicting` 可直接濾掉衝突候選。
+- 並行派遣：`work_ready` 會標出每個可開始工作與同專案進行中工作 `scopePaths` 的交集（`scopeConflicts`），支援 `excludeConflicting` 與 `disjointBatch` 挑選互不重疊的整批工作，並列出租約已過期的 `expiredLeases`；`work_update` 可寫入 `workerSessionId` 與 `leaseTtlSeconds`（`1`–`86400` 秒）供 `takeover` 接手。
 - 跨代理接續：建立工作時記下 git HEAD，brief 直接列出 `git diff <baseCommit>`；`work_update` 用 `evidence.kind=handoff` 留交接、`kind=ruling` 留決定，換代理接手時看得到。
 - 非 git 專案：以正規化絕對路徑建立專案身分；有舊 `.ultrawork/tasks.json` 時接回原本的 projectId。先在 `X` 建工作後，從 `X/plugins` 開啟會接回同一個專案；`/` 與系統暫存根目錄不會建立路徑專案。`Test-Server-Folia` 這類資料夾不需要額外設定。
 - 伺服器驗證：`verify_run` 只能執行白名單 runner（`bun`、`npm`、`pytest`、`cargo`、`gradle`、`swift`）或專案 `script` runner（`scripts/{verify,check,test}.sh`，不接受 args、不經過 shell）。完整輸出寫到 `outputPath`，回應只帶精簡尾端與錯誤重點；證據附上 git 工作區指紋，用來判斷驗證後是否又改了檔案。
@@ -20,7 +20,7 @@ SmileWork 是跨代理共用的本機 MCP 伺服器。它透過 stdio 連上 Cla
 - 知識：寫入前檢查、版本、歷史、還原、退役與升級。知識可以標註 `scopePaths`，`work_get` 產生 brief 時自動帶入相關的 decision／pitfall，並記錄 `brief_hit`。`status` 與整理提示會列出過時知識與低效規則候選，只供整理代理決定，不會自動退役。
 - 訊號：記錄糾正、失敗、修好、審查退回與教訓。
 - 對話：索引 Claude Code、Codex、OpenCode 與 Pi 的對話紀錄，支援搜尋與讀取。
-- SmileWork Studio：從原始碼執行 `bun run ui` 啟動只綁定 `127.0.0.1` 的本機看板，以 WebSocket 即時更新工作、知識、訊號與對話索引。跨專案顯示 30 分鐘內有異動的代理與工作，知識可直接以 Markdown 編輯與預覽，手機與平板有對應版面。
+- SmileWork Studio：從原始碼執行 `bun run ui` 啟動只綁定 `127.0.0.1` 的本機看板，以 WebSocket 即時更新工作、知識、訊號、遙測與對話索引。支援 Swarm Live 多路工蜂監控（顯示 `workerSessionId`、`worktreePath` 與即時租約倒數）、Worker／Orchestrator 雙視角 **Scorecard（評分總覽）** 下鑽分析、知識 Markdown 編輯與預覽，以及手機與平板版面。
 - 匯出與匯入：舊版 `.ultrawork/` 匯出成 `smilework-export` v1，再匯入本機資料庫。
 - MCP resources 與 prompts：工作看板、單一工作、知識索引，以及派工、審查、整理三個提示。
 
@@ -151,6 +151,7 @@ Pi 的 `~/.pi/agent/mcp.json`（專案層是 `.pi/mcp.json`）：
 - [Codex](docs/hosts/codex.md)
 - [Pi](docs/hosts/pi.md)
 - [整理代理](docs/hosts/curator.md)
+- [WorkBee](docs/hosts/workbee.md)
 - [共同設定與 profile 說明](docs/hosts/README.md)
 
 ## 跑完一輪工作
@@ -177,12 +178,14 @@ Pi 的 `~/.pi/agent/mcp.json`（專案層是 `.pi/mcp.json`）：
 | `smilework doctor [--json]` | 檢查設定、資料庫、專案、actor、技能連結與對話索引。 |
 | `smilework project list` | 列出已登記的專案；`--project` 可先登記指定路徑。 |
 | `smilework project relink` | 專案搬移後，用 `--id` 或 `--from` 重新對應。 |
-| `smilework hooks install` | 安裝選配的 git pre-commit 檢查，擋下含已登記工作或計畫 ID 的提交。 |
-| `smilework hooks uninstall` | 移除本工具建立的 pre-commit，不動別人的 hook。 |
-| `smilework hooks status` | 顯示 pre-commit 狀態。 |
+| `smilework hooks install [--project <path>] [--force] [--prepare-commit-msg]` | 安裝選配的 git `pre-commit` 檢查，擋下含已登記 ID 的提交。加上 `--prepare-commit-msg`（選用、**預設關閉**）會一併安裝把 `SmileWork-Id: <workId>` 附加到 commit message 的 hook。 |
+| `smilework hooks uninstall` | 移除本工具建立的 hook（`pre-commit` 與 `prepare-commit-msg`），不動別人的 hook。 |
+| `smilework hooks status` | 顯示 `pre-commit` 與 `prepare-commit-msg` 的安裝狀態。 |
 | `smilework hooks check` | 檢查暫存變更是否含已登記 ID。 |
 | `smilework transcripts status` | 顯示對話索引狀態。 |
 | `smilework transcripts index` | 建立或增量更新索引；`--rebuild` 先清空再重建。 |
+| `smilework telemetry ingest [--json]` | 以唯讀、冪等方式增量匯入 WorkBee 的 `telemetry.jsonl`。 |
+| `smilework score --role worker\|orchestrator [...]` | 計算 Worker 或 Orchestrator 確定性評分表（支援 `--project`、`--since`、`--group-by`、`--compare-prefix`、`--json`）。 |
 | `smilework link` | 把使用者層或專案層技能連到宿主技能資料夾；`--host all\|claude\|pi` 指定宿主。 |
 | `smilework export` | 從本機資料庫輸出 `smilework-export` v1。 |
 | `smilework export-v3` | 把舊版 `.ultrawork/` 資料輸出成 `smilework-export` v1。 |
@@ -190,6 +193,8 @@ Pi 的 `~/.pi/agent/mcp.json`（專案層是 `.pi/mcp.json`）：
 | `smilework usage record` | 記錄一次工具或知識使用事件。 |
 
 每個子命令都支援 `--help`。
+
+> **關於 `prepare-commit-msg` trailer hook**：`SmileWork-Id` commit trailer 為**選用功能且預設關閉**。只有在需要讓單一進行中工作分支的提交自動附上 `SmileWork-Id: <workId>` 時，才於 `smilework hooks install` 加上 `--prepare-commit-msg`。若專案或團隊規範禁止在 commit message 寫入工作 ID，請維持關閉（不要傳入 `--prepare-commit-msg`；若先前曾啟用，請執行 `smilework hooks uninstall` 後再重新安裝不含該旗標的 hook）。
 
 ## 本機看板
 
@@ -200,6 +205,11 @@ bun run ui
 ```
 
 預設在 `http://127.0.0.1:4173`，資料來自同一個 `~/.smilework/` 資料庫，`SMILEWORK_UI_PORT` 可以改埠號。`bun run ui:dev` 以 Vite 開發模式啟動（含 API 與 WebSocket 後端），`bun run ui:build` 只建置前端。伺服器只綁定 loopback，不會對外開放；npm 套件不含 `apps/web`。
+
+本機看板包含以下能力：
+- **Swarm Live 多路工蜂監控**：展開各代理的執行中任務，顯示 `workerSessionId`、精簡 `worktreePath` 與即時租約倒數／過期警示。
+- **評分總覽（Scorecard）**：支援 Worker 與 Orchestrator 雙視角、時間區間／專案／分組／A/B 前綴篩選，以及切片下鑽檢視問題工作 ID、`run_telemetry` 明細與對話紀錄。
+- **背景遙測監聽**：有瀏覽器連線時自動監聽並增量匯入 `<workbeeDataDir>/telemetry.jsonl`（外接硬碟或目錄未掛載時會安靜跳過）。
 
 ## 資料位置
 

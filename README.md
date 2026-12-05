@@ -12,7 +12,7 @@ The current version is 0.4.1. Install it globally with `bun add -g smilework` an
 - Three tool profiles: `worker` (12), `curator` (15), and `full` (21).
 - Work lifecycle: create, claim, submit for review, and complete. `in_progress -> review` is the review submission step for medium- and high-risk work, requiring passing `verify_run` evidence on the current workspace and passing diff hygiene and `scopePaths` checks. `work_complete` applies the same fresh-evidence and diff checks to medium- and high-risk work while keeping low-risk work lightweight. High-risk work also requires a non-owner `approve`. Once claimed, other agents must use `takeover` or `handoff` to modify an `in_progress` item. Work items can record `worktreePath` and `branchName`; after leaving `open`, `acceptance` criteria are frozen and changes require an `acceptance-change` ruling.
 - Repro chain and loop breaker: `workType: "bugfix"` enables `requireRepro` by default on creation; review submission and completion require server-issued evidence showing the same command first failed and then passed after code edits, unless exempted with a `repro-override` ruling. `verify_run` transitions an item to `blocked` after 3 consecutive failures with the same error signature across file edits, or when `maxVerifyAttempts` is reached.
-- Parallel dispatch: `work_ready` annotates each ready item with `scopeConflicts` showing `scopePaths` intersections against `in_progress` items in the same project, and `excludeConflicting` filters out conflicting candidates.
+- Parallel dispatch: `work_ready` annotates each ready item with `scopeConflicts` showing `scopePaths` intersections against `in_progress` items in the same project, supports `excludeConflicting` and `disjointBatch` for mutually non-overlapping batches, and surfaces timed-out leases in `expiredLeases`. `work_update` supports `workerSessionId` and `leaseTtlSeconds` (`1`–`86400`s) for `takeover` recovery.
 - Cross-agent continuity: `work_create` records the git `HEAD` as `baseCommit`, and the brief includes `git diff <baseCommit>`. `work_update` records handoffs via `evidence.kind=handoff` and decisions via `kind=ruling`, both visible to the next agent taking over.
 - Non-git projects: project identity is derived from the canonicalized absolute path, reusing the original `projectId` if legacy `.ultrawork/tasks.json` exists. After creating work in `X`, opening from `X/plugins` resolves back to the same project; `/` and system temp roots do not create path-based projects. Directories such as `Test-Server-Folia` work without extra setup.
 - Server-side verification: `verify_run` only runs allowlisted runners (`bun`, `npm`, `pytest`, `cargo`, `gradle`, `swift`) or the project `script` runner (`scripts/{verify,check,test}.sh`, no args, no shell). Full output is written to `outputPath`, while the response returns a compact tail and error highlights. Evidence attaches a git workspace `treeFingerprint` to detect file edits after verification.
@@ -20,7 +20,7 @@ The current version is 0.4.1. Install it globally with `bun add -g smilework` an
 - Knowledge: pre-write checks, versioning, history, revert, retire, and promote. Knowledge items can declare `scopePaths`; `work_get` automatically includes matching `decision` / `pitfall` entries in the brief and records a `brief_hit` event. `status` and the consolidation prompt surface aging knowledge and low-effectiveness rule candidates for the curator to decide without auto-retiring anything.
 - Signals: record corrections, failures, fixes, review rejections, and lessons.
 - Transcripts: index conversation logs from Claude Code, Codex, OpenCode, and Pi for search and reading.
-- SmileWork Studio: run `bun run ui` from source to start a local board bound to `127.0.0.1` with WebSocket live updates for work, knowledge, signals, and the transcript index. Displays agents and work items active within the last 30 minutes across projects, supports Markdown editing and preview for knowledge, and adapts to mobile and tablet layouts.
+- SmileWork Studio: run `bun run ui` from source to start a local board bound to `127.0.0.1` with WebSocket live updates for work, knowledge, signals, telemetry, and the transcript index. Displays Swarm Live multi-session activity (`workerSessionId`, `worktreePath`, lease countdowns), dual-perspective Worker/Orchestrator **Scorecard** analytics with drill-down, Markdown editing and preview for knowledge, and mobile/tablet layouts.
 - Export and import: export legacy `.ultrawork/` data to `smilework-export` v1 and import it into the local database.
 - MCP resources and prompts: work board, single work item, knowledge index, plus `brief`, `review`, and `consolidate` prompts.
 
@@ -151,6 +151,7 @@ For a curator agent, use the same command with `SMILEWORK_PROFILE` set to `curat
 - [Codex](docs/hosts/codex.md)
 - [Pi](docs/hosts/pi.md)
 - [Curator](docs/hosts/curator.md)
+- [WorkBee](docs/hosts/workbee.md)
 - [Shared configuration and profiles](docs/hosts/README.md)
 
 ## Workflow
@@ -177,12 +178,14 @@ The table below uses the installed `smilework` binary. When running from source,
 | `smilework doctor [--json]` | Check configuration, database, project resolution, actor, skill links, and transcript index. |
 | `smilework project list` | List registered projects; pass `--project` to register a path first. |
 | `smilework project relink` | Relink a moved project using `--id` or `--from`. |
-| `smilework hooks install` | Install the optional git pre-commit check that blocks commits containing registered work or plan IDs. |
-| `smilework hooks uninstall` | Remove the pre-commit hook installed by SmileWork without touching other hooks. |
-| `smilework hooks status` | Show pre-commit hook status. |
+| `smilework hooks install [--project <path>] [--force] [--prepare-commit-msg]` | Install the optional git `pre-commit` check that blocks commits containing registered IDs. Adding `--prepare-commit-msg` (opt-in, **disabled by default**) also installs a hook that appends `SmileWork-Id: <workId>` as a commit trailer. |
+| `smilework hooks uninstall` | Remove hooks installed by SmileWork (`pre-commit` and `prepare-commit-msg`) without touching other hooks. |
+| `smilework hooks status` | Show installation status for both `pre-commit` and `prepare-commit-msg`. |
 | `smilework hooks check` | Check staged changes for registered IDs. |
 | `smilework transcripts status` | Show transcript index status. |
 | `smilework transcripts index` | Build or incrementally update the index; pass `--rebuild` to clear and rebuild. |
+| `smilework telemetry ingest [--json]` | Incrementally ingest WorkBee's `telemetry.jsonl` into local SQLite (idempotent, read-only source). |
+| `smilework score --role worker\|orchestrator [...]` | Compute deterministic Worker or Orchestrator scorecards (`--project`, `--since`, `--group-by`, `--compare-prefix`, `--json`). |
 | `smilework link` | Link user-level or project-level skills into host skill directories; use `--host all\|claude\|pi` to select hosts. |
 | `smilework export` | Export `smilework-export` v1 from the local database. |
 | `smilework export-v3` | Export legacy `.ultrawork/` data to `smilework-export` v1. |
@@ -190,6 +193,8 @@ The table below uses the installed `smilework` binary. When running from source,
 | `smilework usage record` | Record a tool or knowledge usage event. |
 
 Every subcommand supports `--help`.
+
+> **Note on `prepare-commit-msg` trailer hook**: The `SmileWork-Id` commit trailer hook is **opt-in and disabled by default**. Only pass `--prepare-commit-msg` to `smilework hooks install` when you want commits on a branch with a single `in_progress` work item to receive a `SmileWork-Id: <workId>` trailer automatically. If your project or team rules prohibit writing work IDs into commit messages, leave `--prepare-commit-msg` disabled (do not pass the flag; if previously enabled, run `smilework hooks uninstall` and reinstall without `--prepare-commit-msg`).
 
 ## Studio
 
@@ -200,6 +205,11 @@ bun run ui
 ```
 
 It listens on `http://127.0.0.1:4173` by default, reading from the same `~/.smilework/` database. Set `SMILEWORK_UI_PORT` to change the port. `bun run ui:dev` starts Vite in development mode (with API and WebSocket backend), and `bun run ui:build` builds only the frontend. The server binds only to loopback and is not exposed externally; the npm package does not include `apps/web`.
+
+Studio includes:
+- **Swarm Live monitoring**: expands each active agent to show concurrent worker sessions (`workerSessionId`), shortened `worktreePath`, and live lease countdowns or expiry alerts.
+- **Scorecard workspace**: switches between Worker and Orchestrator views with time-window, project, group-by, and Worker A/B prompt-prefix filters, plus slice drill-down to problem work IDs, `run_telemetry` execution details, and transcripts.
+- **Background telemetry ingestion**: while clients are connected, the backend automatically watches and incrementally ingests `<workbeeDataDir>/telemetry.jsonl` (silently skipping when an external drive or directory is not mounted).
 
 ## Data location
 
