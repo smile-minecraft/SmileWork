@@ -100,6 +100,30 @@ describe("scopePaths 與 ruling 豁免", () => {
     expect(isPathInScope("README.md", ["."])).toBe(true);
   });
 
+  test("結尾的 ** 可跨任意層且不含同層鄰檔", () => {
+    const scope = ["tests/work/lifecycle/**"];
+    expect(isPathInScope("tests/work/lifecycle/a.ts", scope)).toBe(true);
+    expect(isPathInScope("tests/work/lifecycle/x/y.ts", scope)).toBe(true);
+    expect(isPathInScope("tests/work/lifecycle.ts", scope)).toBe(false);
+    expect(isPathInScope("tests/work/other/a.ts", scope)).toBe(false);
+  });
+
+  test("* 不跨目錄分隔，**/ 可為零層", () => {
+    expect(isPathInScope("src/a.ts", ["src/*.ts"])).toBe(true);
+    expect(isPathInScope("src/x/a.ts", ["src/*.ts"])).toBe(false);
+    expect(isPathInScope("src/a.js", ["src/*.ts"])).toBe(false);
+    expect(isPathInScope("src/a.ts", ["src/**/*.ts"])).toBe(true);
+    expect(isPathInScope("src/x/a.ts", ["src/**/*.ts"])).toBe(true);
+    expect(isPathInScope("src/x/y/a.ts", ["src/**/*.ts"])).toBe(true);
+  });
+
+  test("glob 中的正規表示式特殊字元會被跳脫", () => {
+    expect(isPathInScope("src/aXts", ["src/*.ts"])).toBe(false);
+    expect(isPathInScope("src/aXts", ["src/**/*.ts"])).toBe(false);
+    expect(isPathInScope("src/abts", ["src/a.ts"])).toBe(false);
+    expect(isPathInScope("src/(a).ts", ["src/(a).ts"])).toBe(true);
+  });
+
   test("ruling 提到規則名只放行該規則；diff-hygiene 與 scope-override 是整體豁免", () => {
     const changes = {
       baseRef: "HEAD",

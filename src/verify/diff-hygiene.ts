@@ -408,13 +408,48 @@ function normalizeScopePath(value: string): string {
   return value.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
 }
 
-/** scopePaths 為空時不限制；完全相同或位於某個 scopePath 資料夾底下才算在範圍內。 */
+const REGEXP_SPECIAL_CHAR = /[.*+?^${}()|[\]\\]/;
+
+/**
+ * 把只含 `*` 與 `**` 的 glob 轉成錨定整段路徑的 RegExp：
+ * `*` 不跨 `/`；`**` 跨任意層，後面接斜線時可為零層；其餘字元一律跳脫。
+ */
+function globToRegExp(glob: string): RegExp {
+  let pattern = "";
+  let index = 0;
+  while (index < glob.length) {
+    if (glob.startsWith("**", index)) {
+      index += 2;
+      if (glob.startsWith("/", index)) {
+        pattern += "(?:.*/)?";
+        index += 1;
+      } else {
+        pattern += ".*";
+      }
+      continue;
+    }
+    const char = glob.charAt(index);
+    index += 1;
+    if (char === "*") {
+      pattern += "[^/]*";
+      continue;
+    }
+    pattern += REGEXP_SPECIAL_CHAR.test(char) ? `\\${char}` : char;
+  }
+  return new RegExp(`^${pattern}$`);
+}
+
+/**
+ * scopePaths 為空時不限制；含萬用字元時以 glob 比對整段路徑，
+ * 否則完全相同或位於某個 scopePath 資料夾底下才算在範圍內。
+ */
 export function isPathInScope(path: string, scopePaths: readonly string[]): boolean {
   if (scopePaths.length === 0) return true;
   const target = normalizeScopePath(path);
   return scopePaths.some((raw) => {
     const scope = normalizeScopePath(raw);
     if (scope === "" || scope === ".") return true;
+    if (scope.includes("*")) return globToRegExp(scope).test(target);
     return target === scope || target.startsWith(`${scope}/`);
   });
 }
