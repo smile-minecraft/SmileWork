@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { expectFail, expectOk, withWorkTools } from "./helpers.ts";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { readGitHead } from "../../../src/verify/git-state.ts";
+import { createGitRepo } from "../../helpers/git.ts";
+import { expectFail, expectOk, withWorkTools, type WorkTestContext } from "./helpers.ts";
 
 interface LeaseRow {
   owner: string;
@@ -51,6 +55,60 @@ function leaseExpiredEvents(openDb: () => Database, workId: string): Array<{
   } finally {
     db.close();
   }
+}
+
+function git(cwd: string, args: readonly string[]): void {
+  const result = Bun.spawnSync(["git", ...args], {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "SmileWork Test",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "SmileWork Test",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    },
+  });
+  if (result.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} 失敗：${result.stderr.toString("utf8")}`);
+  }
+}
+
+/** 在暫存目錄建一個獨立 repo，當作工作綁定的 worktree。 */
+async function createBoundRepo(context: WorkTestContext, name: string): Promise<string> {
+  return createGitRepo(join(context.home, "..", "worktrees", name));
+}
+
+/** 建立工作並在認領時綁定 worktree。 */
+async function startBoundWork(
+  context: WorkTestContext,
+  worktreePath: string,
+  input: Record<string, unknown> = {},
+): Promise<{ id: string; version: number }> {
+  const work = expectOk(
+    await context.call("work_create", { title: "worktree 閘門", ...input }),
+  ).data.work;
+  const started = expectOk(
+    await context.call("work_update", {
+      id: work.id,
+      expectedVersion: 1,
+      status: "in_progress",
+      worktreePath,
+      branchName: "feat/bound",
+    }),
+  ).data.work;
+  return { id: started.id, version: started.version };
+}
+
+function writeVerifyScript(worktreePath: string, exitCode: number): void {
+  mkdirSync(join(worktreePath, "scripts"), { recursive: true });
+  const script = join(worktreePath, "scripts", "verify.sh");
+  writeFileSync(script, `#!/bin/sh\necho "worktree verify"\nexit ${exitCode}\n`, "utf8");
+  chmodSync(script, 0o755);
+}
+
+function commitAll(worktreePath: string, message: string): void {
+  git(worktreePath, ["add", "-A"]);
+  git(worktreePath, ["commit", "-m", message]);
 }
 
 describe("蜂群租約認領與續期", () => {
@@ -321,6 +379,147 @@ describe("蜂群租約認領與續期", () => {
       );
       expect(blank.code).toBe("VALIDATION_ERROR");
       expect(readLeaseRow(context.openDb, work.id).version).toBe(1);
+    });
+  });
+});
+
+describe("worktree 綁定時的送審與結案閘門", () => {
+  test("送審以綁定 worktree 的指紋為準，主 repo 的改動不影響", async () => {
+    await withWorkTools(async (context) => {
+      const worktree = await createBoundRepo(context, "review-worktree");
+      const work = await startBoundWork(context, worktree, { risk: "medium" });
+      writeVerifyScript(worktree, 0);
+      commitAll(worktree, "add verify script");
+
+      const verified = expectOk(await context.call("verify_run", { workId: work.id, runner: "script", script: "verify" })).data;
+      expect(verified).toMatchObject({ passed: true, workingTreeClean: true });
+
+      // 主 repo 有未提交改動；若閘門錯看主 repo 就會因指紋不同而擋下。
+      writeFileSync(join(context.projectPath, "main-only.txt"), "dirty\n", "utf8");
+
+      const submitted = expectOk(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: work.version,
+          status: "review",
+        }),
+      ).data.work;
+      expect(submitted).toMatchObject({ status: "review", worktreePath: worktree });
+    });
+  });
+
+  test("綁定的 worktree 不存在時送審 fail closed，不退回主 repo", async () => {
+    await withWorkTools(async (context) => {
+      const missing = join(context.home, "unmounted-worktree");
+      const work = await startBoundWork(context, missing, { risk: "low" });
+
+      const submitted = expectFail(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: work.version,
+          status: "review",
+        }),
+      );
+      expect(submitted.code).toBe("INVALID_CWD");
+      expect(String(submitted.message)).toContain("worktree 不存在或磁碟未掛載");
+      expect(String(submitted.message)).toContain(missing);
+
+      const row = readLeaseRow(context.openDb, work.id);
+      expect(row.version).toBe(work.version);
+    });
+  });
+
+  test("結案對準 worktree 的 scopePaths，成功時把 worktree HEAD 寫進 completed_commit", async () => {
+    await withWorkTools(async (context) => {
+      const worktree = await createBoundRepo(context, "complete-worktree");
+      const work = await startBoundWork(context, worktree, {
+        risk: "medium",
+        scopePaths: ["scripts", "src"],
+        acceptance: ["可以結案"],
+      });
+      writeVerifyScript(worktree, 0);
+      commitAll(worktree, "add verify script");
+
+      // 範圍外檔案先就位再驗證，讓證據指紋與結案當下一致。
+      writeFileSync(join(worktree, "src-note.txt"), "outside scope\n", "utf8");
+      const verified = expectOk(
+        await context.call("verify_run", { workId: work.id, runner: "script", script: "verify" }),
+      ).data;
+      expect(verified.passed).toBe(true);
+      const evidenceId = (verified.evidence as { evidenceId: string }).evidenceId;
+
+      const blocked = expectFail(
+        await context.call("work_complete", {
+          id: work.id,
+          expectedVersion: work.version,
+          acceptance: [{ criterion: "可以結案", met: true, evidenceIds: [evidenceId] }],
+        }),
+      );
+      expect(blocked.code).toBe("SCOPE_VIOLATION");
+      expect(blocked.data).toMatchObject({ scopeViolations: ["src-note.txt"] });
+
+      // 移除範圍外檔案後重新驗證再結案，並記錄綁定 worktree 的 HEAD。
+      rmSync(join(worktree, "src-note.txt"));
+      const reverified = expectOk(
+        await context.call("verify_run", { workId: work.id, runner: "script", script: "verify" }),
+      ).data;
+      const reverifiedId = (reverified.evidence as { evidenceId: string }).evidenceId;
+      const completed = expectOk(
+        await context.call("work_complete", {
+          id: work.id,
+          expectedVersion: work.version,
+          acceptance: [{ criterion: "可以結案", met: true, evidenceIds: [reverifiedId] }],
+        }),
+      ).data;
+      const head = readGitHead(worktree);
+      expect(completed).toMatchObject({ status: "done", completedCommit: head });
+      expect(readLeaseRow(context.openDb, work.id).completed_commit).toBe(head);
+      expect(readGitHead(context.projectPath)).not.toBe(head);
+
+      const fetched = expectOk(await context.call("work_get", { id: work.id })).data.work;
+      expect(fetched.completedCommit).toBe(head);
+    });
+  });
+
+  test("非 git 目錄結案時 completed_commit 維持 NULL", async () => {
+    await withWorkTools(async (context) => {
+      const plain = join(context.home, "..", "plain-worktree");
+      writeVerifyScript(plain, 0);
+      const work = await startBoundWork(context, plain, { risk: "low", acceptance: ["純目錄"] });
+
+      const verified = expectOk(
+        await context.call("verify_run", { workId: work.id, runner: "script", script: "verify" }),
+      ).data;
+      expect(verified.gitHead).toBeNull();
+      const evidenceId = (verified.evidence as { evidenceId: string }).evidenceId;
+
+      const completed = expectOk(
+        await context.call("work_complete", {
+          id: work.id,
+          expectedVersion: work.version,
+          acceptance: [{ criterion: "純目錄", met: true, evidenceIds: [evidenceId] }],
+        }),
+      ).data;
+      expect(completed).toMatchObject({ status: "done", completedCommit: null });
+      expect(readLeaseRow(context.openDb, work.id).completed_commit).toBeNull();
+    });
+  });
+
+  test("綁定的 worktree 不存在時結案 fail closed", async () => {
+    await withWorkTools(async (context) => {
+      const missing = join(context.home, "..", "gone-worktree");
+      const work = await startBoundWork(context, missing, { risk: "low", acceptance: ["不存在"] });
+
+      const completed = expectFail(
+        await context.call("work_complete", {
+          id: work.id,
+          expectedVersion: work.version,
+          acceptance: [{ criterion: "不存在", met: true, evidenceIds: [] }],
+        }),
+      );
+      expect(completed.code).toBe("INVALID_CWD");
+      expect(String(completed.message)).toContain("worktree 不存在或磁碟未掛載");
+      expect(readLeaseRow(context.openDb, work.id).version).toBe(work.version);
     });
   });
 });

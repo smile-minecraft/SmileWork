@@ -15,6 +15,7 @@ import { createToolContext } from "../../src/mcp/context.ts";
 import type { ToolContext } from "../../src/mcp/types.ts";
 import { sha256Hex } from "../../src/shared/hash.ts";
 import { tool } from "../../src/tools/verify/verify-run.ts";
+import { captureGitWorkspaceState, readGitHead } from "../../src/verify/git-state.ts";
 import { DEFAULT_MAX_OUTPUT_BYTES } from "../../src/verify/run.ts";
 import { insertTestWorkItem } from "../helpers/db.ts";
 import { createGitRepo } from "../helpers/git.ts";
@@ -799,3 +800,102 @@ describe("verify_run 的執行邊界", () => {
     });
   });
 });
+
+describe("verify_run 對準工作綁定的 worktree", () => {
+  test("綁定 worktree 時以它為執行、指紋與證據的根目錄", async () => {
+    await withVerifyFixture(async (fixture) => {
+      const worktree = await createWorktree(fixture);
+      const marker = join(fixture.root, "ran-in-worktree");
+      fixture.install("pytest", `printf "PWD:%s\\n" "$PWD"; touch "${marker}"`);
+
+      const response = await callVerify(fixture, { workId: fixture.workId, runner: "pytest" });
+
+      expect(response.ok).toBe(true);
+      expect(response.data?.cwd).toBe(realpathSync(worktree));
+      expect(String(response.data?.stdout)).toContain(realpathSync(worktree));
+      expect(existsSync(marker)).toBe(true);
+
+      const expected = captureGitWorkspaceState(worktree);
+      expect(response.data?.gitHead).toBe(expected.gitHead);
+      expect(response.data?.treeFingerprint).toBe(expected.treeFingerprint);
+      expect(response.data?.treeFingerprint).not.toBe(
+        captureGitWorkspaceState(fixture.project).treeFingerprint,
+      );
+
+      const evidence = response.data?.evidence as { evidenceId: string };
+      const row = readEvidenceRow(fixture.db, evidence.evidenceId);
+      const details = JSON.parse(row.details ?? "{}") as Record<string, unknown>;
+      expect(details.cwd).toBe(realpathSync(worktree));
+      expect(details.treeFingerprint).toBe(expected.treeFingerprint);
+    });
+  });
+
+  test("worktree 不存在時 fail closed，不執行也不退回主 repo", async () => {
+    await withVerifyFixture(async (fixture) => {
+      const marker = join(fixture.root, "should-not-run");
+      fixture.install("pytest", `touch "${marker}"`);
+      bindWorktree(fixture, join(fixture.root, "gone-worktree"));
+
+      const response = await callVerify(fixture, { workId: fixture.workId, runner: "pytest" });
+
+      expect(response.ok).toBe(false);
+      expect(response.code).toBe("INVALID_CWD");
+      expect(String(response.message)).toContain("worktree 不存在或磁碟未掛載");
+      expect(String(response.message)).toContain(join(fixture.root, "gone-worktree"));
+      expect(existsSync(marker)).toBe(false);
+      expect(fixture.db.query("SELECT COUNT(*) AS count FROM evidence").get()).toEqual({ count: 0 });
+    });
+  });
+
+  test("cwd 不在綁定的 worktree 內時拒絕，避免驗到主 repo", async () => {
+    await withVerifyFixture(async (fixture) => {
+      const worktree = await createWorktree(fixture);
+      fixture.install("pytest", 'printf "PWD:%s\\n" "$PWD"');
+
+      const outside = await callVerify(fixture, {
+        workId: fixture.workId,
+        runner: "pytest",
+        cwd: fixture.project,
+      });
+      expect(outside.ok).toBe(false);
+      expect(outside.code).toBe("INVALID_CWD");
+
+      const inside = join(worktree, "tests", "unit");
+      mkdirSync(inside, { recursive: true });
+      const accepted = await callVerify(fixture, {
+        workId: fixture.workId,
+        runner: "pytest",
+        cwd: "tests/unit",
+      });
+      expect(accepted.ok).toBe(true);
+      expect(accepted.data?.cwd).toBe(realpathSync(inside));
+    });
+  });
+
+  test("未綁定 worktree 的工作維持原本的專案根目錄", async () => {
+    await withVerifyFixture(async (fixture) => {
+      fixture.install("pytest", 'printf "PWD:%s\\n" "$PWD"');
+
+      const response = await callVerify(fixture, { workId: fixture.workId, runner: "pytest" });
+
+      expect(response.ok).toBe(true);
+      expect(response.data?.cwd).toBe(realpathSync(fixture.project));
+      expect(response.data?.gitHead).toBe(readGitHead(fixture.project));
+    });
+  });
+});
+
+/** 在暫存 repo 之外建一個獨立 repo 當作工作綁定的 worktree。 */
+async function createWorktree(fixture: VerifyFixture): Promise<string> {
+  const worktree = await createGitRepo(join(fixture.root, "bound-worktree"));
+  // 多一個未追蹤檔，讓指紋與主 repo 不同，證明指紋來自綁定的 worktree。
+  writeFileSync(join(worktree, "worktree-only.txt"), "bound\n", "utf8");
+  bindWorktree(fixture, worktree);
+  return worktree;
+}
+
+function bindWorktree(fixture: VerifyFixture, worktreePath: string): void {
+  fixture.db
+    .query("UPDATE work_items SET worktree_path = ? WHERE work_id = ?")
+    .run(worktreePath, fixture.workId);
+}

@@ -52,7 +52,7 @@ import {
   type GateIssue,
   type WorkspaceSnapshot,
 } from "./gates.ts";
-import { captureWorkspaceSnapshot, loadEvidenceReferences } from "./lifecycle.ts";
+import { captureWorkspaceSnapshot, loadEvidenceReferences, resolveWorkRoot } from "./lifecycle.ts";
 
 /** 工作工具對外承諾的錯誤碼；其他工具的錯誤碼留在各自的模組。 */
 export const WORK_ERROR_CODES = {
@@ -1306,6 +1306,8 @@ function acceptanceChangeRuling(rulings: readonly WorkRulingInput[]): WorkRuling
 /**
  * baseCommit refresh 與送審（in_progress → review）的工作區快照都在交易外擷取，
  * 避免 git 指令持有 SQLite 寫入鎖；工作在這段期間被改動時，交易內的版本檢查會擋下。
+ * 工作綁定 worktree 時兩者都對準該 worktree；路徑不存在時 resolveWorkRoot 會丟出
+ * INVALID_CWD，讓送審 fail closed，而不是去檢查主 repo。
  */
 function prepareBaseCommitRefresh(
   db: Database,
@@ -1329,7 +1331,21 @@ function prepareBaseCommitRefresh(
   ) {
     return null;
   }
-  return computeBaseCommitRefresh(project.worktreePath, current.baseCommit);
+  return computeBaseCommitRefresh(
+    resolveWorkRoot({
+      projectRoot: project.worktreePath,
+      worktreePath: effectiveWorktreePath(current.worktreePath, input.worktreePath),
+    }),
+    current.baseCommit,
+  );
+}
+
+/** 這次更新會生效的 worktree 綁定；同一次請求改綁定時以新值為準。 */
+function effectiveWorktreePath(
+  current: string | null,
+  requested: string | null | undefined,
+): string | null {
+  return requested === undefined ? current : normalizeOptionalText(requested);
 }
 
 function prepareReviewSubmission(
@@ -1344,7 +1360,10 @@ function prepareReviewSubmission(
     return null;
   }
   return captureWorkspaceSnapshot(
-    project.worktreePath,
+    resolveWorkRoot({
+      projectRoot: project.worktreePath,
+      worktreePath: effectiveWorktreePath(current.worktreePath, input.worktreePath),
+    }),
     refreshedBaseCommit ?? current.baseCommit,
   );
 }
@@ -1762,7 +1781,11 @@ export function updateWork(
 
         if (status === "review" && current.status === "in_progress") {
           const workspace =
-            prepared ?? captureWorkspaceSnapshot(project.worktreePath, effectiveBaseCommit);
+            prepared ??
+            captureWorkspaceSnapshot(
+              resolveWorkRoot({ projectRoot: project.worktreePath, worktreePath }),
+              effectiveBaseCommit,
+            );
           const rulings = [
             ...loadWorkContinuity(db, project.projectId, input.id).rulings,
             ...requestRulings,

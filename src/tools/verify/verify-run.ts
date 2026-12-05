@@ -8,6 +8,7 @@ import {
   smileworkHomeForDatabase,
   writeVerificationEvidence,
 } from "../../verify/index.ts";
+import { resolveWorkRoot } from "../../work/lifecycle.ts";
 
 const inputSchema = z.object({
   workId: z.string().min(1).optional().describe("與 workItemId 擇一。"),
@@ -49,8 +50,8 @@ export const tool = defineTool({
       const project = context.resolveProject(input.projectPath);
       const db = context.db();
       const work = db
-        .query<{ work_id: string }, [string, string]>(
-          "SELECT work_id FROM work_items WHERE work_id = ? AND project_id = ?",
+        .query<{ work_id: string; worktree_path: string | null }, [string, string]>(
+          "SELECT work_id, worktree_path FROM work_items WHERE work_id = ? AND project_id = ?",
         )
         .get(workId, project.projectId);
       if (!work) {
@@ -62,9 +63,15 @@ export const tool = defineTool({
         );
       }
 
-      const gitStateBefore = captureGitWorkspaceState(project.worktreePath);
-      const result = await runVerification({
+      // 綁定 worktree 的工作一律以該 worktree 為驗證根目錄；路徑不存在時 fail closed。
+      const projectRoot = resolveWorkRoot({
         projectRoot: project.worktreePath,
+        worktreePath: work.worktree_path,
+      });
+
+      const gitStateBefore = captureGitWorkspaceState(projectRoot);
+      const result = await runVerification({
+        projectRoot,
         runner: input.runner,
         script: input.script,
         args: input.args,
@@ -79,7 +86,7 @@ export const tool = defineTool({
         workId: work.work_id,
         actor: context.actor,
         result,
-        projectRoot: project.worktreePath,
+        projectRoot,
         gitStateBefore,
       });
 

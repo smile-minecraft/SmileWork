@@ -25,9 +25,9 @@ export interface WorkRow {
   acceptance_results: string | null;
   review: string | null;
   reviewed_version: number | null;
+  completed_commit: string | null;
   version: number;
 }
-
 export interface InsertWorkOptions {
   workId?: string;
   title?: string;
@@ -39,17 +39,20 @@ export interface InsertWorkOptions {
   version?: number;
   review?: WorkReview | null;
   reviewedVersion?: number | null;
+  /** 工作綁定的 worktree 路徑；省略代表未綁定。 */
+  worktreePath?: string | null;
 }
 
 /** 建立暫存資料庫與可注入的 tool context，所有識別碼都指向同一個測試專案。 */
 export async function withLifecycle<T>(
   run: (fixture: LifecycleFixture) => T | Promise<T>,
+  options: { projectRoot?: string } = {},
 ): Promise<T> {
   return withTestDatabase(async ({ db }) => {
     const projectId = insertTestProject(db);
     const project: ProjectContext = {
       projectId,
-      worktreePath: `/tmp/${projectId}`,
+      worktreePath: options.projectRoot ?? `/tmp/${projectId}`,
       commonDir: `/tmp/${projectId}/.git`,
       rootPath: `/tmp/${projectId}`,
     };
@@ -87,9 +90,9 @@ export function insertWork(db: Database, projectId: string, options: InsertWorkO
   db.query(
     `INSERT INTO work_items (
        work_id, project_id, kind, title, status, resolution, owner, priority,
-       acceptance, risk, review, reviewed_version, version,
+       acceptance, risk, review, reviewed_version, worktree_path, version,
        created_at, updated_at, created_by, updated_by
-     ) VALUES (?, ?, 'task', ?, ?, ?, ?, 'normal', ?, ?, ?, ?, ?, ?, ?, 'build', 'build')`,
+     ) VALUES (?, ?, 'task', ?, ?, ?, ?, 'normal', ?, ?, ?, ?, ?, ?, ?, ?, 'build', 'build')`,
   ).run(
     workId,
     projectId,
@@ -101,6 +104,7 @@ export function insertWork(db: Database, projectId: string, options: InsertWorkO
     options.risk ?? null,
     review ? JSON.stringify(review) : null,
     reviewedVersion,
+    options.worktreePath ?? null,
     options.version ?? 1,
     now,
     now,
@@ -157,7 +161,7 @@ export function readWork(db: Database, workId: string): WorkRow | null {
     db
       .query<WorkRow, [string]>(
         `SELECT work_id, status, resolution, owner, risk, acceptance, acceptance_results,
-                review, reviewed_version, version
+                review, reviewed_version, completed_commit, version
          FROM work_items WHERE work_id = ?`,
       )
       .get(workId) ?? null
