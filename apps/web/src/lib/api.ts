@@ -11,12 +11,15 @@ import type {
   ProjectSummary,
   ReviewVerdict,
   RiskLevel,
+  ScoreReport,
+  ScoreRole,
   SignalKind,
   SignalScope,
   SignalStatus,
   SignalView,
   TranscriptHit,
   TranscriptTurn,
+  TelemetryRunsPayload,
   WorkDetailPayload,
   WorkItemView,
   WorkKind,
@@ -89,6 +92,35 @@ export const api = {
     }>("/api/status"),
 
   liveAgents: () => request<LiveAgentsSnapshot>("/api/agents/live"),
+
+  getScores: (params: {
+    role: ScoreRole;
+    projectId?: string;
+    since?: string;
+    groupBy?: string[];
+    comparePrefix?: [string, string];
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set("role", params.role);
+    if (params.projectId) qs.set("projectId", params.projectId);
+    if (params.since) qs.set("since", params.since);
+    if (params.groupBy && params.groupBy.length > 0) {
+      qs.set("groupBy", params.groupBy.join(","));
+    }
+    if (params.comparePrefix) {
+      qs.append("comparePrefix", params.comparePrefix[0]);
+      qs.append("comparePrefix", params.comparePrefix[1]);
+    }
+    return request<ScoreReport>(`/api/scores?${qs.toString()}`);
+  },
+
+  listTelemetryRuns: (params: { workId?: string; projectId?: string; limit?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.workId) qs.set("workId", params.workId);
+    if (params.projectId) qs.set("projectId", params.projectId);
+    qs.set("limit", String(params.limit ?? 50));
+    return request<TelemetryRunsPayload>(`/api/telemetry/runs?${qs.toString()}`);
+  },
 
   listProjects: () => request<{ projects: ProjectSummary[] }>("/api/projects"),
 

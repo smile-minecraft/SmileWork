@@ -11,7 +11,7 @@
     "start": "bun run build && bun run server/index.ts",
     "serve": "bun run server/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
-    "test": "bun test tests ./tests/render/markdown-view.tsx"
+    "test": "bun test tests ./tests/render/markdown-view.tsx ./tests/render/swarm-scorecard.tsx"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",

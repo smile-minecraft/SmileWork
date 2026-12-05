@@ -96,3 +96,8 @@ export function splitComma(input: string): string[] {
     .map((part) => part.trim())
     .filter(Boolean);
 }
+
+/** 遙測的 sessionId 是裸 ID；對話索引的 sessionRef 帶來源前綴。 */
+export function toTranscriptRef(sessionId: string): string {
+  return sessionId.includes(":") ? sessionId : `workbee:${sessionId}`;
+}

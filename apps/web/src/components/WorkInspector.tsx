@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, FileTerminal, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FileTerminal, MessageSquareText, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import {
   EVENT_KIND_LABELS,
@@ -9,11 +9,14 @@ import {
   splitComma,
   splitLines,
   STATUS_LABELS,
+  toTranscriptRef,
 } from "../lib/format";
 import type {
   EvidenceOutputPayload,
   ReviewVerdict,
   RiskLevel,
+  TelemetryRunSummary,
+  TelemetryRunsPayload,
   WorkDetailPayload,
   WorkItemView,
   WorkPriority,
@@ -32,6 +35,7 @@ interface WorkInspectorProps {
   onMutated: () => void;
   onUnsavedChange: (unsaved: boolean) => void;
   onNotify: (message: string, isError?: boolean) => void;
+  onOpenTranscript?: (sessionRef: string) => void;
 }
 
 const VALID_NEXT_STATUSES: Record<WorkStatus, WorkStatus[]> = {
@@ -43,6 +47,71 @@ const VALID_NEXT_STATUSES: Record<WorkStatus, WorkStatus[]> = {
   cancelled: ["cancelled"],
 };
 
+/** 純顯示區塊：WorkInspector 與渲染測試共用同一份 run_telemetry 呈現。 */
+export function WorkTelemetryPanel({
+  workId,
+  telemetry,
+  loading,
+  onOpenTranscript,
+}: {
+  workId: string;
+  telemetry: TelemetryRunsPayload | null;
+  loading: boolean;
+  onOpenTranscript?: (sessionRef: string) => void;
+}) {
+  const commit = telemetry?.completedCommit ?? null;
+  return (
+    <section className="field work-telemetry" aria-label={`工作執行遙測：${workId}`}>
+      <div className="row-between">
+        <strong className="card-heading">執行遙測（run_telemetry）</strong>
+        {commit && (
+          <span className="mono field-hint" title={commit}>
+            commit {commit.slice(0, 7)}
+          </span>
+        )}
+      </div>
+      {loading ? (
+        <span className="field-hint">正在讀取執行遙測…</span>
+      ) : !telemetry || telemetry.runs.length === 0 ? (
+        <span className="field-hint">這筆工作尚無執行遙測紀錄。</span>
+      ) : (
+        <div className="work-telemetry-runs">
+          {telemetry.runs.map((run: TelemetryRunSummary) => (
+            <div key={run.runId} className="evidence-card work-telemetry-run">
+              <div className="row-between">
+                <strong className="mono break-anywhere">{run.runId}</strong>
+                <span className="tag-pill">{run.stopReason}</span>
+              </div>
+              <div className="work-telemetry-grid">
+                <span>
+                  session <code className="mono break-anywhere">{run.sessionId}</code>
+                </span>
+                <span>harness {run.harness}</span>
+                <span>model {run.model}</span>
+                <span>
+                  steps {run.steps}/{run.maxSteps}
+                </span>
+                <span>uncached {Math.round(run.uncachedInputTokens).toLocaleString("en-US")}</span>
+                <span>duration {run.durationMs}ms</span>
+              </div>
+              {onOpenTranscript && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  data-transcript-ref={toTranscriptRef(run.sessionId)}
+                  onClick={() => onOpenTranscript(toTranscriptRef(run.sessionId))}
+                >
+                  <MessageSquareText size={13} /> 檢視對話紀錄
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function WorkInspector({
   projectId,
   workId,
@@ -51,8 +120,11 @@ export function WorkInspector({
   onMutated,
   onUnsavedChange,
   onNotify,
+  onOpenTranscript,
 }: WorkInspectorProps) {
   const [detail, setDetail] = useState<WorkDetailPayload | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetryRunsPayload | null>(null);
+  const [telemetryLoading, setTelemetryLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const paneRef = useRef<HTMLElement>(null);
@@ -112,6 +184,13 @@ export function WorkInspector({
     try {
       const loaded = await api.getWorkDetail(projectId, workId);
       hydrateForm(loaded);
+      setTelemetry(null);
+      setTelemetryLoading(true);
+      void api
+        .listTelemetryRuns({ workId, limit: 50 })
+        .then(setTelemetry)
+        .catch(() => setTelemetry({ runs: [], completedCommit: null }))
+        .finally(() => setTelemetryLoading(false));
     } catch (err) {
       const message = err instanceof Error ? err.message : "讀取工作詳情失敗。";
       setLoadError(message);
@@ -347,6 +426,11 @@ export function WorkInspector({
             <span className="mono field-hint break-anywhere">
               v{w.version} · {w.id}
             </span>
+            {w.completedCommit && (
+              <span className="mono field-hint" title={w.completedCommit}>
+                commit {w.completedCommit.slice(0, 7)}
+              </span>
+            )}
           </div>
           <h2 className="inspector-title">{w.title}</h2>
           <div className="field-hint">
@@ -600,6 +684,13 @@ export function WorkInspector({
 
         {tab === "evidence" && (
           <>
+            <WorkTelemetryPanel
+              workId={workId}
+              telemetry={telemetry}
+              loading={telemetryLoading}
+              onOpenTranscript={onOpenTranscript}
+            />
+
             <div className="evidence-card">
               <strong className="card-heading">新增交接、決策或筆記</strong>
               <div className="field-grid">
