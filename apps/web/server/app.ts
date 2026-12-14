@@ -75,6 +75,8 @@ export function createWebAppServer(options: WebAppServerOptions = {}): RunningWe
     db: getDb,
     now,
     watchDir: smileworkHome(env),
+    // env 必須一起透傳，否則 RealtimeHub 會退回 process.env，自訂 WORKBEE_DATA_DIR 就收不到遙測。
+    env,
     pollIntervalMs: options.pollIntervalMs,
     debounceMs: options.debounceMs,
   });

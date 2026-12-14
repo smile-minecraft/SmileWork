@@ -72,6 +72,8 @@ export function createToolContext(options: CreateToolContextOptions = {}): ToolC
   return {
     actor,
     actorHint: actorHint(actor),
+    env,
+    cwd,
     db,
     resolveProject(explicitPath?: string): ProjectContext {
       return resolve(explicitPath);

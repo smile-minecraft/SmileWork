@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db/index.ts";
+import { createToolContext } from "../../src/mcp/context.ts";
 import { runTool } from "../../src/mcp/result.ts";
+import type { ToolContext } from "../../src/mcp/types.ts";
 import { registerProject, resolveProject } from "../../src/project/index.ts";
-import { inspectStatus } from "../../src/status/index.ts";
+import { inspectStatus, type StatusReport } from "../../src/status/index.ts";
 import { tool } from "../../src/tools/status/status.ts";
 import { SERVER_NAME, SERVER_VERSION } from "../../src/shared/version.ts";
 import { createGitRepo } from "../helpers/git.ts";
@@ -401,3 +403,33 @@ describe("健康狀態", () => {
     });
   });
 });
+
+describe("status 工具的隔離環境", () => {
+  test("handler 採用 context 的 env 與 cwd，不讀全域 process.env／process.cwd", async () => {
+    await withStatusHome("status-context-env", async ({ env, home, root }) => {
+      const repo = await createGitRepo(join(root, "repo"));
+      const isolatedEnv: NodeJS.ProcessEnv = { ...env, PATH: process.env.PATH };
+      // ToolContext 目前還沒有 env／cwd 欄位（見 src/mcp/types.ts）；工具以結構化存取取值，
+      // 這裡直接把隔離環境掛到 context 上，驗證工具真的看 context 而不是全域 process.env。
+      const context = {
+        ...createToolContext({ env: isolatedEnv, cwd: repo, registerProject: false }),
+        env: isolatedEnv,
+        cwd: repo,
+      } as ToolContext;
+
+      const result = await tool.handler({}, context);
+      const report = result.data as StatusReport;
+
+      expect(report.database.path).toBe(join(home, "smilework.db"));
+      expect(report.project).toMatchObject({
+        status: "resolved",
+        // 專案解析會走 realpath，macOS 的 /var → /private/var 也要對得上。
+        worktreePath: realpathSync(repo),
+      });
+      expect(report.profile.name).toBe("worker");
+      // status 是唯讀工具，隔離環境指到的資料庫不應該被建立。
+      expect(existsSync(join(home, "smilework.db"))).toBe(false);
+    });
+  });
+});
+

@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openDatabase } from "../../../src/db/open.ts";
 import { registerProject } from "../../../src/project/registry.ts";
 import { createWebAppServer, type RunningWebAppServer } from "../server/app.ts";
+import { handleApiRequest, type ApiDependencies } from "../server/routes.ts";
+import { RealtimeHub } from "../server/watcher.ts";
 
 describe("SmileWork Web UI REST API", () => {
   let homeDir: string;
@@ -679,5 +683,173 @@ describe("SmileWork Web UI REST API", () => {
     };
     expect(missingJson.data.runs).toEqual([]);
     expect(missingJson.data.completedCommit).toBeNull();
+  });
+});
+
+describe("SmileWork Web UI 知識落地", () => {
+  const projectId = "proj-webui-knowledge";
+
+  let root: string;
+  let homeDir: string;
+  let projectDir: string;
+  let db: Database;
+  let realtime: RealtimeHub;
+  let deps: ApiDependencies;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "smilework-ui-knowledge-"));
+    homeDir = join(root, ".smilework");
+    projectDir = join(root, "demo-project");
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+
+    const env: NodeJS.ProcessEnv = { ...process.env, SMILEWORK_HOME: homeDir };
+    db = openDatabase({ env });
+    registerProject(db, {
+      projectId,
+      rootPath: projectDir,
+      worktreePath: projectDir,
+      commonDir: `path:${projectDir}`,
+    });
+    realtime = new RealtimeHub({
+      db: () => db,
+      watchDir: homeDir,
+      env,
+      now: () => Date.now(),
+      telemetryDataDir: join(root, "workbee-data"),
+      pollIntervalMs: 60_000,
+    });
+    deps = { db: () => db, env, realtime, now: () => Date.now() };
+  });
+
+  afterEach(() => {
+    realtime.close();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // 直接呼叫路由處理器（不經 Bun.serve），才能在沒有網路埠的環境驗證落地行為。
+  function postKnowledge(path: string, body: unknown): Promise<Response> {
+    return handleApiRequest(
+      new Request(`http://localhost${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-smilework-actor": "human" },
+        body: JSON.stringify(body),
+      }),
+      deps,
+    );
+  }
+
+  test("建立技能會落地 SKILL.md", async () => {
+    const response = await postKnowledge("/api/knowledge", {
+      knowledgeId: "studio-deploy-skill",
+      layer: "project",
+      projectId,
+      kind: "skill",
+      type: "decision",
+      title: "Studio 部署技能",
+      description: "Studio 建立的技能必須落地成 SKILL.md",
+      tags: ["deploy"],
+      content:
+        "---\nname: studio-deploy-skill\ndescription: Studio 建立的技能必須落地成 SKILL.md\n---\n\n# 部署流程\n\n先跑 typecheck，再跑 bun test。\n",
+      reason: "從 Studio 建立技能",
+    });
+    expect(response.status).toBe(201);
+
+    const skillFile = join(projectDir, ".agents", "skills", "studio-deploy-skill", "SKILL.md");
+    expect(existsSync(skillFile)).toBe(true);
+    expect(readFileSync(skillFile, "utf8")).toContain("先跑 typecheck，再跑 bun test。");
+  });
+
+  test("內容檢查沒過時不落地檔案，也不留下 DB 資料", async () => {
+    const response = await postKnowledge("/api/knowledge", {
+      knowledgeId: "studio-broken-skill",
+      layer: "project",
+      projectId,
+      kind: "skill",
+      type: "decision",
+      title: "沒有 frontmatter 的技能",
+      description: "缺少 frontmatter 應該被內容檢查擋下",
+      content: "# 只有標題\n\n沒有 frontmatter。\n",
+    });
+    expect(response.status).toBe(422);
+
+    const skillFile = join(projectDir, ".agents", "skills", "studio-broken-skill", "SKILL.md");
+    expect(existsSync(skillFile)).toBe(false);
+    const row = db
+      .query<{ cnt: number }, [string]>(
+        "SELECT COUNT(*) AS cnt FROM knowledge_entries WHERE knowledge_id = ?",
+      )
+      .get("studio-broken-skill");
+    expect(row?.cnt ?? 0).toBe(0);
+  });
+
+  test("不存在的知識項目回 404 而不是 500", async () => {
+    const response = await handleApiRequest(
+      new Request("http://localhost/api/knowledge/424242"),
+      deps,
+    );
+    expect(response.status).toBe(404);
+    const body = (await response.json()) as { ok: boolean; code: string };
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("KNOWLEDGE_ENTRY_NOT_FOUND");
+  });
+
+  test("更新、還原與退役都會同步落地檔", async () => {
+    const created = await postKnowledge("/api/knowledge", {
+      knowledgeId: "studio-lifecycle-skill",
+      layer: "project",
+      projectId,
+      kind: "skill",
+      type: "decision",
+      title: "Studio 生命週期技能",
+      description: "更新、還原與退役都要同步落地檔",
+      content:
+        "---\nname: studio-lifecycle-skill\ndescription: 更新、還原與退役都要同步落地檔\n---\n\n# 第一次內容\n",
+    });
+    expect(created.status).toBe(201);
+    const createdBody = (await created.json()) as { data: { entry: { id: number } } };
+    const entryId = createdBody.data.entry.id;
+    const skillFile = join(projectDir, ".agents", "skills", "studio-lifecycle-skill", "SKILL.md");
+    expect(readFileSync(skillFile, "utf8")).toContain("第一次內容");
+
+    // 更新：落地檔要跟著換成新內容
+    const patched = await handleApiRequest(
+      new Request(`http://localhost/api/knowledge/${entryId}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json", "x-smilework-actor": "human" },
+        body: JSON.stringify({
+          content:
+            "---\nname: studio-lifecycle-skill\ndescription: 更新、還原與退役都要同步落地檔\n---\n\n# 第二次內容\n",
+        }),
+      }),
+      deps,
+    );
+    expect(patched.status).toBe(200);
+    expect(readFileSync(skillFile, "utf8")).toContain("第二次內容");
+
+    // 還原到第一版：落地檔要還原成第一次的內容
+    const reverted = await handleApiRequest(
+      new Request(`http://localhost/api/knowledge/${entryId}/revert`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-smilework-actor": "human" },
+        body: JSON.stringify({ version: 1 }),
+      }),
+      deps,
+    );
+    expect(reverted.status).toBe(200);
+    expect(readFileSync(skillFile, "utf8")).toContain("第一次內容");
+
+    // 退役：落地檔要移出技能目錄
+    const retired = await handleApiRequest(
+      new Request(`http://localhost/api/knowledge/${entryId}/status`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-smilework-actor": "human" },
+        body: JSON.stringify({ status: "retired" }),
+      }),
+      deps,
+    );
+    expect(retired.status).toBe(200);
+    expect(existsSync(skillFile)).toBe(false);
   });
 });

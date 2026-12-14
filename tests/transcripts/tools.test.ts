@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { createToolContext } from "../../src/mcp/context.ts";
+import type { ToolContext } from "../../src/mcp/types.ts";
 import { buildTranscriptIndex } from "../../src/transcripts/indexer.ts";
 import { createTranscriptReadHandler, tool as readTool, transcriptReadSchema } from "../../src/tools/transcript/read.ts";
 import {
@@ -41,6 +43,30 @@ describe("transcript_search 工具", () => {
       expect((result.data as { results: unknown[] }).results.length).toBeGreaterThan(0);
     });
   });
+
+  test("工具 handler 採用 context 的隔離 env，不讀全域 process.env", async () => {
+    await withTranscriptEnv("tool-search-context-env", async (context) => {
+      const env = {
+        ...context.env,
+        SMILEWORK_CLAUDE_PROJECTS_DIR: fixturePath("claude"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "codex,opencode",
+      };
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+
+      // ToolContext 目前還沒有 env／cwd 欄位（見 src/mcp/types.ts）；工具以結構化存取取值，
+      // 這裡把隔離環境掛到 context 上，驗證 handler 用的是 context 而不是全域 process.env。
+      const toolContext = {
+        ...createToolContext({ env, cwd: context.root, registerProject: false }),
+        env,
+        cwd: context.root,
+      } as ToolContext;
+
+      const result = await searchTool.handler({ query: "timeout", limit: 5 }, toolContext);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect((result.data as { results: unknown[] }).results.length).toBeGreaterThan(0);
+    });
+  });
 });
 
 describe("transcript_read 工具", () => {
@@ -71,6 +97,31 @@ describe("transcript_read 工具", () => {
       if (!result.ok) return;
       const data = result.data as { entries: { text: string }[] };
       expect(data.entries.length).toBeGreaterThan(0);
+    });
+  });
+
+  test("工具 handler 採用 context 的隔離 env，不讀全域 process.env", async () => {
+    await withTranscriptEnv("tool-read-context-env", async (context) => {
+      const env = {
+        ...context.env,
+        SMILEWORK_CLAUDE_PROJECTS_DIR: fixturePath("claude"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "codex,opencode",
+      };
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+
+      const toolContext = {
+        ...createToolContext({ env, cwd: context.root, registerProject: false }),
+        env,
+        cwd: context.root,
+      } as ToolContext;
+
+      const result = await readTool.handler(
+        { sessionRef: "claude:claude-fixture-1", maxTurns: 1 },
+        toolContext,
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect((result.data as { entries: { text: string }[] }).entries.length).toBeGreaterThan(0);
     });
   });
 });

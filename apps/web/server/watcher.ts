@@ -37,6 +37,7 @@ interface SnapshotWatermark {
   knowledgeStamp: string;
   signalsStamp: string;
   projectsStamp: string;
+  runTelemetryStamp: string;
 }
 
 interface EventRow {
@@ -92,6 +93,10 @@ export interface RealtimeHubOptions {
 }
 
 const TELEMETRY_FILE = "telemetry.jsonl";
+/** 增量事件一次抓一批；單批不足 LIMIT 就代表已經排空。 */
+const EVENT_BATCH_LIMIT = 100;
+/** 單次檢查最多追幾批事件，避免一次補齊大量積壓時卡住事件迴圈；剩下的下一輪續傳。 */
+const MAX_EVENT_BATCHES = 50;
 
 /**
  * 監聽 SmileWork SQLite WAL 變更並透過原生 Bun WebSocket 推播事件與髒區通知。
@@ -390,6 +395,12 @@ export class RealtimeHub {
         "SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_at FROM projects",
       )
       .get();
+    // CLI 的 smilework telemetry ingest 只寫 run_telemetry、不寫 events，必須有自己的浮水印。
+    const runTelemetry = db
+      .query<{ cnt: number; max_at: string | null }, []>(
+        "SELECT COUNT(*) AS cnt, MAX(ingested_at) AS max_at FROM run_telemetry",
+      )
+      .get();
 
     return {
       eventsCount: events?.cnt ?? 0,
@@ -399,6 +410,7 @@ export class RealtimeHub {
       knowledgeStamp: `${knowledge?.cnt ?? 0}:${knowledge?.sum_ver ?? 0}:${knowledge?.max_at ?? ""}`,
       signalsStamp: `${signals?.cnt ?? 0}:${signals?.max_at ?? ""}`,
       projectsStamp: `${projects?.cnt ?? 0}:${projects?.max_at ?? ""}`,
+      runTelemetryStamp: `${runTelemetry?.cnt ?? 0}:${runTelemetry?.max_at ?? ""}`,
     };
   }
 
@@ -423,6 +435,7 @@ export class RealtimeHub {
       if (current.evidenceStamp !== prev.evidenceStamp) dirty.add("work");
       if (current.knowledgeStamp !== prev.knowledgeStamp) dirty.add("knowledge");
       if (current.signalsStamp !== prev.signalsStamp) dirty.add("signals");
+      if (current.runTelemetryStamp !== prev.runTelemetryStamp) dirty.add("telemetry");
     }
 
     const newEventsByProject = new Map<string, EventFeedItem[]>();
@@ -435,24 +448,34 @@ export class RealtimeHub {
 
       for (const row of projectMaxes) {
         const prevSeq = this.lastSequenceByProject.get(row.project_id) ?? 0;
-        if (row.max_seq > prevSeq) {
+        if (row.max_seq <= prevSeq) continue;
+
+        // 一次增量可能遠超過 LIMIT 100 筆：分批讀到排空，而且游標只推進到真正送出去的那一筆，
+        // 否則中間的事件會被永久跳過。
+        const collected: EventFeedItem[] = [];
+        let cursor = prevSeq;
+        for (let batch = 0; batch < MAX_EVENT_BATCHES; batch += 1) {
           const rows = db
-            .query<EventRow, [string, number]>(
+            .query<EventRow, [string, number, number]>(
               `SELECT event_id, project_id, sequence, kind, actor, actor_model, work_id,
                       from_status, to_status, resolution, summary, details, created_at
                FROM events
                WHERE project_id = ? AND sequence > ?
                ORDER BY sequence ASC
-               LIMIT 100`,
+               LIMIT ?`,
             )
-            .all(row.project_id, prevSeq);
-          if (rows.length > 0) {
-            const mapped = rows.map(mapEventRow);
-            newEventsByProject.set(row.project_id, mapped);
-            dirty.add("work");
-          }
-          this.lastSequenceByProject.set(row.project_id, row.max_seq);
+            .all(row.project_id, cursor, EVENT_BATCH_LIMIT);
+          if (rows.length === 0) break;
+          collected.push(...rows.map(mapEventRow));
+          cursor = rows[rows.length - 1]!.sequence;
+          if (rows.length < EVENT_BATCH_LIMIT) break;
         }
+
+        if (collected.length > 0) {
+          newEventsByProject.set(row.project_id, collected);
+          dirty.add("work");
+        }
+        this.lastSequenceByProject.set(row.project_id, cursor);
       }
     }
 

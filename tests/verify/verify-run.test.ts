@@ -799,6 +799,41 @@ describe("verify_run 的執行邊界", () => {
       expect(String(response.data?.stdout)).toContain(realpathSync(unit));
     });
   });
+
+  test("子程序環境採用 context 的隔離 env，不讀全域 process.env", async () => {
+    await withVerifyFixture(async (fixture) => {
+      fixture.install("bun", 'printf "HOME:%s\\n" "$HOME"');
+      const isolatedHome = join(fixture.root, "isolated-home");
+      mkdirSync(isolatedHome, { recursive: true });
+
+      // context 的 env 是 createMcpServer({ env }) 傳進來的隔離環境，子程序必須以它為準。
+      // ToolContext 目前還沒有 env 欄位（見 src/mcp/types.ts）；工具以結構化存取取值，
+      // 這裡把隔離環境掛到 context 上，驗證子程序真的看 context 而不是全域 process.env。
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        SMILEWORK_HOME: fixture.home,
+        SMILEWORK_PROJECT: fixture.project,
+        SMILEWORK_ACTOR: "test-agent",
+        SMILEWORK_MODEL: "test-model",
+        HOME: isolatedHome,
+      };
+      const isolatedContext = {
+        ...createToolContext({
+          env: isolatedEnv,
+          cwd: fixture.project,
+          db: fixture.db,
+        }),
+        env: isolatedEnv,
+      } as ToolContext;
+
+      const response = (await tool.handler(
+        { workId: fixture.workId, runner: "bun", script: "test" },
+        isolatedContext,
+      )) as ToolResponse;
+
+      expect(response.ok).toBe(true);
+      expect(String(response.data?.stdout)).toContain(`HOME:${isolatedHome}`);
+    });
+  });
 });
 
 describe("verify_run 對準工作綁定的 worktree", () => {

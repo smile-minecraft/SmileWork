@@ -3,6 +3,7 @@ import { defineTool } from "../../mcp/define-tool.ts";
 import { readTranscriptSession } from "../../transcripts/read.ts";
 import type { TranscriptServiceOptions } from "../../transcripts/search.ts";
 import type { ToolResult } from "../../shared/result.ts";
+import { type TranscriptToolContext, transcriptServiceOptions } from "./search.ts";
 
 export const transcriptReadSchema = z.object({
   sessionRef: z.string().min(1).describe("transcript_search 結果中的 sessionRef。"),
@@ -21,8 +22,9 @@ export type TranscriptReadToolInput = z.infer<typeof transcriptReadSchema>;
 
 export function createTranscriptReadHandler(
   options: TranscriptServiceOptions = {},
-): (input: TranscriptReadToolInput) => ToolResult {
-  return (input) => readTranscriptSession(input, options);
+): (input: TranscriptReadToolInput, context?: TranscriptToolContext) => ToolResult {
+  return (input, context) =>
+    readTranscriptSession(input, transcriptServiceOptions(options, context));
 }
 
 export const tool = defineTool({

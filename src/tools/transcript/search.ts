@@ -4,6 +4,24 @@ import { searchTranscripts, type TranscriptServiceOptions } from "../../transcri
 import { TRANSCRIPT_SOURCES } from "../../transcripts/types.ts";
 import type { ToolResult } from "../../shared/result.ts";
 
+/**
+ * createMcpServer({ env, cwd }) 的隔離環境會放在 ToolContext 上；對話工具的 env 一律以
+ * context 為準，只有 context 沒帶到時才退回建立 handler 時給的選項與目前行程的 process.env。
+ * ToolContext 型別補上 env 之後這裡會直接生效。
+ */
+export interface TranscriptToolContext {
+  readonly actorHint: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export function transcriptServiceOptions(
+  options: TranscriptServiceOptions,
+  context?: TranscriptToolContext,
+): TranscriptServiceOptions {
+  const env = context?.env ?? options.env;
+  return env === undefined ? options : { ...options, env };
+}
+
 export const transcriptSearchSchema = z.object({
   query: z
     .string()
@@ -24,8 +42,8 @@ export type TranscriptSearchToolInput = z.infer<typeof transcriptSearchSchema>;
 
 export function createTranscriptSearchHandler(
   options: TranscriptServiceOptions = {},
-): (input: TranscriptSearchToolInput) => ToolResult {
-  return (input) => searchTranscripts(input, options);
+): (input: TranscriptSearchToolInput, context?: TranscriptToolContext) => ToolResult {
+  return (input, context) => searchTranscripts(input, transcriptServiceOptions(options, context));
 }
 
 export const tool = defineTool({

@@ -1,7 +1,27 @@
 import { z } from "zod";
 import { defineTool } from "../../mcp/define-tool.ts";
+import type { ToolContext } from "../../mcp/types.ts";
 import { ok } from "../../shared/result.ts";
 import { inspectStatus, type DatabaseHealthStatus, type StatusReport } from "../../status/index.ts";
+
+/**
+ * createMcpServer({ env, cwd }) 的隔離環境會放在 ToolContext 上；status 一律以 context 為準，
+ * 不再直接讀全域 process.env／process.cwd()。ToolContext 型別補上 env／cwd 之後這兩個存取子
+ * 會直接生效，工具端不必再改。
+ */
+interface ContextEnvironment {
+  readonly actorHint: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly cwd?: string;
+}
+
+function statusEnv(context: ToolContext): NodeJS.ProcessEnv {
+  return (context as ContextEnvironment).env ?? process.env;
+}
+
+function statusCwd(context: ToolContext): string {
+  return (context as ContextEnvironment).cwd ?? process.cwd();
+}
 
 const DATABASE_LABELS: Record<DatabaseHealthStatus, string> = {
   ok: "正常",
@@ -44,6 +64,8 @@ export const tool = defineTool({
   inputSchema: z.object({}),
   handler: (_input, context) => {
     const report = inspectStatus({
+      env: statusEnv(context),
+      cwd: statusCwd(context),
       actor: context.actor,
       actorHint: context.actorHint,
     });
