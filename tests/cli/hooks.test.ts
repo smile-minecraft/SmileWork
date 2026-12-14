@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { appendTrailer, formatTrailer, hasTrailer } from "../../src/cli/hooks/trailer.ts";
 import { openDatabase } from "../../src/db/index.ts";
 import type { Actor } from "../../src/domain/actor.ts";
 import { registerProject, resolveProject } from "../../src/project/index.ts";
@@ -356,6 +357,93 @@ describe("hooks 子命令", () => {
     });
   }, 30_000);
 
+  test("超過 maxBuffer 的大 diff 不會因 ENOBUFS 靜默放行", async () => {
+    await withCliEnvironment("cli-hooks-check-big-diff", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedRegisteredWork(repo, context.home, env);
+
+      // 單一檔案就超過 execFileSync 預設 1 MiB 緩衝上限。
+      const filler = "x".repeat(2 * 1024 * 1024);
+      await stageFile(repo, "big.txt", `${filler}\n請參考 ${workId}\n`);
+
+      const result = await runCli(["hooks", "check", "--staged", "--json"], env, repo);
+      expect(result.exitCode).toBe(1);
+      const payload = parseJson<HookCheckPayload>(result.stdout);
+      expect(payload.findings.some((finding) => finding.id === workId)).toBe(true);
+    });
+  }, 30_000);
+
+  test("使用者設定 diff.external 時仍會抓到暫存內容裡的 ID", async () => {
+    await withCliEnvironment("cli-hooks-check-ext-diff", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedRegisteredWork(repo, context.home, env);
+      await runGit(repo, ["config", "diff.external", "true"]);
+
+      await stageFile(repo, "notes.md", `請參考 ${workId} 的說明\n`);
+      const result = await runCli(["hooks", "check", "--staged", "--json"], env, repo);
+      expect(result.exitCode).toBe(1);
+      const payload = parseJson<HookCheckPayload>(result.stdout);
+      expect(payload.findings.some((finding) => finding.id === workId)).toBe(true);
+    });
+  }, 30_000);
+
+  test("非 ASCII 檔名不會被跳脫，finding 路徑維持原樣", async () => {
+    await withCliEnvironment("cli-hooks-check-quotepath", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedRegisteredWork(repo, context.home, env);
+
+      await stageFile(repo, "報告.md", `請參考 ${workId} 的說明\n`);
+      const result = await runCli(["hooks", "check", "--staged", "--json"], env, repo);
+      expect(result.exitCode).toBe(1);
+      const payload = parseJson<HookCheckPayload>(result.stdout);
+      expect(payload.findings).toEqual([
+        { id: workId, path: "報告.md", line: 1, text: `請參考 ${workId} 的說明` },
+      ]);
+    });
+  }, 30_000);
+
+  test("git hook 帶進來的 GIT_DIR 不會讓 hooks check 誤報 NOT_GIT_REPOSITORY", async () => {
+    await withCliEnvironment("cli-hooks-git-env", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const other = await createRepo(join(context.root, "other"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedRegisteredWork(repo, context.home, env);
+
+      await stageFile(repo, "notes.md", `請參考 ${workId} 的說明\n`);
+      // git 跑 hook 或 rebase -x 時會設定這些變數，指向別的 repo 也不能影響檢查。
+      const hookEnv = {
+        ...env,
+        GIT_DIR: join(other, ".git"),
+        GIT_WORK_TREE: other,
+        GIT_INDEX_FILE: join(other, ".git", "index"),
+        GIT_COMMON_DIR: join(other, ".git"),
+      };
+      const result = await runCli(["hooks", "check", "--staged", "--json"], hookEnv, repo);
+      expect(result.exitCode).toBe(1);
+      const payload = parseJson<HookCheckPayload>(result.stdout);
+      expect(payload.findings.some((finding) => finding.id === workId)).toBe(true);
+    });
+  }, 30_000);
+
   test("資料庫不存在時 hook check 不阻擋提交", async () => {
     await withCliEnvironment("cli-hooks-no-db", async (context) => {
       const repo = await createRepo(join(context.root, "repo"));
@@ -523,6 +611,29 @@ describe("prepare-commit-msg trailer hook", () => {
       const withBlock = await commitMessage(repo);
       expect(withBlock).toContain(`Refs: 42\nSmileWork-Id: ${workId}`);
       expect(countOccurrences(withBlock, "SmileWork-Id:")).toBe(1);
+    });
+  }, 30_000);
+
+  test("prepare-commit-msg 環境裡的 GIT_DIR 不會讓 trailer 查無工作", async () => {
+    await withCliEnvironment("cli-hooks-trailer-git-env", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      const workId = seedBoundWork(repo, context.home, env, {
+        status: "in_progress",
+        branchName: "main",
+      });
+
+      const messageFile = join(context.root, "git-env-message.txt");
+      writeFileSync(messageFile, "feat: git env\n", "utf8");
+      // git 在跑 prepare-commit-msg 時會把 GIT_DIR 等變數傳給 hook。
+      const hookEnv = { ...env, GIT_DIR: join(context.root, "missing", ".git") };
+      const applied = await runCli(["hooks", "trailer", messageFile, "message"], hookEnv, repo);
+      expect(applied.exitCode).toBe(0);
+      expect(readFileSync(messageFile, "utf8")).toContain(`SmileWork-Id: ${workId}`);
     });
   }, 30_000);
 
@@ -752,6 +863,61 @@ describe("prepare-commit-msg trailer hook", () => {
       expect(blocked.exitCode).not.toBe(0);
       expect(blocked.stderr).toContain(workId);
       expect(await commitMessage(repo)).toBe("initial");
+    });
+  }, 30_000);
+});
+
+describe("commit message trailer 的插入位置", () => {
+  /** git commit 自己寫進訊息檔的 `#` 說明註解；註解之前的內容才是使用者要提交的訊息。 */
+  const COMMENT_BLOCK = [
+    "# Please enter the commit message for your changes. Lines starting",
+    "# with '#' will be ignored, and an empty message aborts the commit.",
+    "#",
+    "# On branch main",
+    "# Changes to be committed:",
+    "#\tmodified:   feature.txt",
+    "#",
+  ].join("\n");
+
+  test("appendTrailer 把 trailer 插在第一個 # 註解區塊之前", () => {
+    const workId = "work-trailer-unit-1";
+    const result = appendTrailer(`feat: add feature\n\n${COMMENT_BLOCK}\n`, workId);
+
+    expect(result).toContain(formatTrailer(workId));
+    expect(result.indexOf(formatTrailer(workId))).toBeLessThan(result.indexOf("# Please enter"));
+    expect(result).toContain(COMMENT_BLOCK);
+    expect(hasTrailer(result, workId)).toBe(true);
+  });
+
+  test("註解之前沒有任何訊息內容時 appendTrailer 不改動訊息", () => {
+    const message = `\n${COMMENT_BLOCK}\n`;
+    expect(appendTrailer(message, "work-trailer-unit-2")).toBe(message);
+  });
+
+  test("互動式 commit 留空訊息時不會因為 hook 塞入 trailer 而完成空提交", async () => {
+    await withCliEnvironment("cli-hooks-empty-message", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      const env = {
+        ...context.env,
+        SMILEWORK_ACTOR: "build",
+        SMILEWORK_MODEL: "test-model",
+      };
+      seedBoundWork(repo, context.home, env, {
+        status: "in_progress",
+        branchName: "main",
+      });
+      await runCli(["hooks", "install", "--project", repo, "--prepare-commit-msg"], env);
+
+      await stageFile(repo, "feature.txt", "新功能的內容\n");
+      const before = await runGit(repo, ["rev-parse", "HEAD"]);
+
+      // GIT_EDITOR=true 等於使用者在編輯器直接存檔：訊息檔只剩 git 的 # 說明註解。
+      const commit = await gitWithEnvironment(repo, ["commit"], {
+        ...env,
+        GIT_EDITOR: "true",
+      });
+      expect(commit.exitCode).not.toBe(0);
+      expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(before);
     });
   }, 30_000);
 });

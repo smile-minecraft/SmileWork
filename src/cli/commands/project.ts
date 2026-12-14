@@ -16,6 +16,9 @@ interface ParsedArgs {
   flags: Set<string>;
 }
 
+/** 不接值的布林旗標；沒列出又沒帶 = 的 --選項才會吃下後面的值。 */
+const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["json"]);
+
 function parseArgs(args: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const values = new Map<string, string>();
@@ -31,6 +34,11 @@ function parseArgs(args: readonly string[]): ParsedArgs {
     const separator = body.indexOf("=");
     if (separator >= 0) {
       values.set(body.slice(0, separator), body.slice(separator + 1));
+      continue;
+    }
+    // 布林旗標不能吃掉後面的位置參數，例如 relink --json /new/path --id <id>。
+    if (BOOLEAN_FLAGS.has(body)) {
+      flags.add(body);
       continue;
     }
     const next = args[index + 1];
