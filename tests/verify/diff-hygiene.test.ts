@@ -299,6 +299,39 @@ describe("collectWorkspaceChanges", () => {
     });
   });
 
+  test("上游刪掉同路徑檔案、本地再以 untracked 補上時不算只來自上游", async () => {
+    await withTempDir("hygiene-upstream-untracked", async (root) => {
+      const repo = await createGitRepo(join(root, "repo"));
+      mkdirSync(join(repo, "docs"), { recursive: true });
+      writeFileSync(join(repo, "docs", "note.md"), "upstream note\n", "utf8");
+      git(repo, ["add", "docs/note.md"]);
+      git(repo, ["commit", "-q", "-m", "add docs note"]);
+      const base = git(repo, ["rev-parse", "HEAD"]);
+
+      // 上游把 docs/note.md 刪掉，並發佈到受信任的 remote-tracking 分支。
+      git(repo, ["checkout", "-q", "-b", "upstream"]);
+      git(repo, ["rm", "-q", "docs/note.md"]);
+      git(repo, ["commit", "-q", "-m", "upstream removes note"]);
+      const upstream = git(repo, ["rev-parse", "HEAD"]);
+      git(repo, ["update-ref", "refs/remotes/origin/main", upstream]);
+      git(repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+
+      // 工作分支仍停在舊 base，合併上游後本地再以 untracked 檔案補回同路徑。
+      git(repo, ["checkout", "-q", "-b", "feature", base]);
+      git(repo, ["merge", "-q", "--no-ff", "upstream", "-m", "merge upstream"]);
+      mkdirSync(join(repo, "docs"), { recursive: true });
+      writeFileSync(join(repo, "docs", "note.md"), "local rewrite\n", "utf8");
+
+      const changes = collectWorkspaceChanges(repo, base);
+      expect(changes?.upstreamBase?.changedFiles).toContain("docs/note.md");
+      expect(changes?.upstreamBase?.worktreeChangedFiles).toContain("docs/note.md");
+
+      const hygiene = evaluateDiffHygiene(changes!, { scopePaths: ["src/"], rulings: [] });
+      expect(hygiene.staleBase).toBeUndefined();
+      expect(hygiene.scopeViolations).toContain("docs/note.md");
+    });
+  });
+
   test("專案根目錄是 repo 子資料夾時只看子資料夾，路徑相對於專案根目錄", async () => {
     await withTempDir("hygiene-subdir", async (root) => {
       const repo = await createGitRepo(join(root, "repo"));

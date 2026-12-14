@@ -223,6 +223,60 @@ describe("work_ready", () => {
     });
   });
 
+  test("excludeConflicting 與 disjointBatch 同時開啟時仍計入衝突排除數", async () => {
+    await withWorkTools(async (context) => {
+      const running = expectOk(
+        await context.call("work_create", { title: "進行中", scopePaths: ["src/work/"] }),
+      ).data.work;
+      expectOk(
+        await context.call("work_update", {
+          id: running.id,
+          expectedVersion: 1,
+          status: "in_progress",
+          leaseTtlSeconds: 3600,
+        }),
+      );
+      const conflicting = expectOk(
+        await context.call("work_create", { title: "衝突候選", scopePaths: ["src/work/ready.ts"] }),
+      ).data.work;
+      const free = expectOk(
+        await context.call("work_create", { title: "無衝突候選", scopePaths: ["tests/work/"] }),
+      ).data.work;
+
+      const ready = expectOk(
+        await context.call("work_ready", { excludeConflicting: true, disjointBatch: true }),
+      );
+      expect(ready.data.items.map((item: { id: string }) => item.id)).toEqual([free.id]);
+      expect(ready.data.items.map((item: { id: string }) => item.id)).not.toContain(
+        conflicting.id,
+      );
+      expect(ready.data.excludedConflicts).toBe(1);
+    });
+  });
+
+  test("名額已滿後不再把後面的候選算成排除", async () => {
+    await withWorkTools(async (context) => {
+      const first = expectOk(
+        await context.call("work_create", { title: "先建立", scopePaths: ["tests/work/"] }),
+      ).data.work;
+      const overlapping = expectOk(
+        await context.call("work_create", {
+          title: "後面且重疊",
+          scopePaths: ["tests/work/b.ts"],
+        }),
+      ).data.work;
+
+      const ready = expectOk(
+        await context.call("work_ready", { disjointBatch: true, limit: 1 }),
+      );
+      expect(ready.data.items.map((item: { id: string }) => item.id)).toEqual([first.id]);
+      expect(ready.data.items.map((item: { id: string }) => item.id)).not.toContain(
+        overlapping.id,
+      );
+      expect(ready.data.excludedConflicts).toBe(0);
+    });
+  });
+
   test("expiredLeases 列出過期租約，未過期與無租約的不列入", async () => {
     await withWorkTools(async (context) => {
       const expired = expectOk(

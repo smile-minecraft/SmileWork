@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { defineTool } from "../../mcp/define-tool.ts";
+import { requireWorkProject } from "../../work/crud.ts";
 import { reviewWork } from "../../work/lifecycle.ts";
 
 export const tool = defineTool({
@@ -22,7 +23,7 @@ export const tool = defineTool({
     reviewer: z.string().min(1).max(200).optional(),
   }),
   handler: (input, context) => {
-    const project = context.resolveProject();
+    const project = requireWorkProject(context);
     return reviewWork(context.db(), project.projectId, context.actor, {
       id: input.id,
       expectedVersion: input.expectedVersion,

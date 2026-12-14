@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { openDatabase } from "../../../src/db/index.ts";
+import { registerProject } from "../../../src/project/registry.ts";
+import { resolveProject } from "../../../src/project/resolve.ts";
+import { updateWork } from "../../../src/work/crud.ts";
 import { expectFail, expectOk, withWorkTools, type WorkTestContext } from "./helpers.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -160,6 +164,41 @@ describe("work_update baseCommit refresh", () => {
       expect(submitted.work).toMatchObject({ status: "review", baseCommit: upstream });
       expect(submitted.baseCommitRefresh.changed).toBe(true);
       expect(verified.passed).toBe(true);
+    });
+  });
+
+  test("已經在資料庫交易內時仍可 refresh baseCommit", async () => {
+    await withWorkTools(async (context) => {
+      const work = await startWork(context, { scopePaths: ["src/"] });
+      const { upstream } = await mergeUpstream(context);
+      const project = resolveProject({ explicitPath: context.projectPath, env: context.env });
+
+      const db = openDatabase({ home: context.home });
+      try {
+        registerProject(db, project);
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const updated = expectOk(
+            updateWork(
+              db,
+              project,
+              { name: "build", model: "test-model", declared: true },
+              {
+                id: work.id,
+                expectedVersion: work.version,
+                refreshBaseCommit: true,
+              },
+            ),
+          );
+          db.exec("COMMIT");
+          expect(updated.data.work.baseCommit).toBe(upstream);
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      } finally {
+        db.close();
+      }
     });
   });
 

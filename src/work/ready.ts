@@ -182,37 +182,34 @@ export function listReadyWorks(
     scopeConflicts: findScopeConflicts(work, running),
   }));
 
-  const kept = excludeConflicting
-    ? items.filter((item) => item.scopeConflicts.length === 0)
-    : items;
-
   const selected: ReadyWorkView[] = [];
-  let batchExcluded = 0;
-  if (disjointBatch) {
-    for (const item of kept) {
-      // 空 scopePaths 無法證明不衝突，排除在批次外。
-      if (item.scopePaths.length === 0) {
-        batchExcluded += 1;
-        continue;
-      }
-      if (item.scopeConflicts.length > 0 || overlapsChosen(item, selected)) {
-        batchExcluded += 1;
-        continue;
-      }
-      selected.push(item);
+  let excludedConflicts = 0;
+  for (const item of items) {
+    // 名額已滿之後的候選不算排除，否則後面的候選會污染排除計數。
+    if (selected.length >= input.limit) break;
+    if (excludeConflicting && item.scopeConflicts.length > 0) {
+      excludedConflicts += 1;
+      continue;
     }
-    selected.splice(input.limit);
-  } else {
-    selected.push(...kept.slice(0, input.limit));
+    if (!disjointBatch) {
+      selected.push(item);
+      continue;
+    }
+    // 批次內互斥：空 scopePaths 無法證明不衝突，與已選中或進行中工作重疊的也排除。
+    if (
+      item.scopePaths.length === 0 ||
+      item.scopeConflicts.length > 0 ||
+      overlapsChosen(item, selected)
+    ) {
+      excludedConflicts += 1;
+      continue;
+    }
+    selected.push(item);
   }
 
   return {
     items: selected,
-    excludedConflicts: disjointBatch
-      ? batchExcluded
-      : excludeConflicting
-        ? items.length - kept.length
-        : 0,
+    excludedConflicts,
     expiredLeases: loadExpiredLeases(db, projectId, now),
   };
 }

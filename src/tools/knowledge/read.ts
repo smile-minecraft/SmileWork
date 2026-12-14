@@ -128,8 +128,11 @@ export function knowledgeEntryView(entry: KnowledgeEntry) {
     tags: entry.tags,
     pinned: entry.pinned,
     source: entry.source,
+    scopePaths: entry.scopePaths,
     status: entry.status,
     currentVersion: entry.currentVersion,
+    /** 樂觀鎖版本；knowledge_update 等工具要用同一個值。 */
+    version: entry.version,
     workId: entry.workId,
     createdAt: entry.createdAt,
     updatedAt: entry.updatedAt,

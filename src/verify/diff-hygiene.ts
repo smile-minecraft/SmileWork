@@ -65,7 +65,10 @@ export interface UpstreamBaseInfo {
   upstreamRef: string;
   /** 舊基準到新基準之間由上游帶入的檔案。 */
   changedFiles: string[];
-  /** 新基準到目前工作區仍被改動的檔案；untracked 檔案不在此清單。 */
+  /**
+   * 新基準到目前工作區仍被改動的檔案，含本地 untracked 檔案：上游刪掉同路徑、
+   * 本地又補一個 untracked 檔時，那是這份工作自己的改動，不能算成只來自上游。
+   */
   worktreeChangedFiles: string[];
 }
 
@@ -348,7 +351,11 @@ export function computeBaseCommitRefresh(
   };
 }
 
-function collectUpstreamBaseInfo(projectRoot: string, baseCommit: string): UpstreamBaseInfo | null {
+function collectUpstreamBaseInfo(
+  projectRoot: string,
+  baseCommit: string,
+  untracked: readonly string[],
+): UpstreamBaseInfo | null {
   try {
     const refresh = computeBaseCommitRefresh(projectRoot, baseCommit);
     if (!refresh.changed || refresh.previousBaseCommit === null) return null;
@@ -371,7 +378,8 @@ function collectUpstreamBaseInfo(projectRoot: string, baseCommit: string): Upstr
       baseRef: refresh.baseCommit,
       upstreamRef: refresh.upstreamRef,
       changedFiles: [...new Set(changedFiles)].sort(),
-      worktreeChangedFiles: [...new Set(worktreeChangedFiles)].sort(),
+      // git diff 看不到 untracked 檔案，這裡補進來才不會把本地新增誤算成上游改動。
+      worktreeChangedFiles: [...new Set([...worktreeChangedFiles, ...untracked])].sort(),
     };
   } catch {
     // stale-base 診斷是 best-effort；沒有可信上游時維持原本的 scope／hygiene 閘門。
@@ -425,7 +433,9 @@ export function collectWorkspaceChanges(
   for (const path of untracked) findings.push(...scanUntrackedFile(projectRoot, path));
 
   const upstreamBase =
-    base.baseSource === "baseCommit" ? collectUpstreamBaseInfo(projectRoot, base.baseRef) : null;
+    base.baseSource === "baseCommit"
+      ? collectUpstreamBaseInfo(projectRoot, base.baseRef, untracked)
+      : null;
 
   return {
     ...base,
