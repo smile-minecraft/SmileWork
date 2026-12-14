@@ -18,7 +18,7 @@ import { tool } from "../../src/tools/verify/verify-run.ts";
 import { captureGitWorkspaceState, readGitHead } from "../../src/verify/git-state.ts";
 import { DEFAULT_MAX_OUTPUT_BYTES } from "../../src/verify/run.ts";
 import { insertTestWorkItem } from "../helpers/db.ts";
-import { createGitRepo } from "../helpers/git.ts";
+import { createGitRepo, createGitWorktree } from "../helpers/git.ts";
 import { withTempHome } from "../helpers/temp.ts";
 
 interface EvidenceRow {
@@ -885,9 +885,13 @@ describe("verify_run 對準工作綁定的 worktree", () => {
   });
 });
 
-/** 在暫存 repo 之外建一個獨立 repo 當作工作綁定的 worktree。 */
+/** 在主 repo 之外建一個同專案的 linked worktree 當作工作綁定的 worktree。 */
 async function createWorktree(fixture: VerifyFixture): Promise<string> {
-  const worktree = await createGitRepo(join(fixture.root, "bound-worktree"));
+  const worktree = await createGitWorktree(
+    fixture.project,
+    join(fixture.root, "bound-worktree"),
+    "feat/bound-worktree",
+  );
   // 多一個未追蹤檔，讓指紋與主 repo 不同，證明指紋來自綁定的 worktree。
   writeFileSync(join(worktree, "worktree-only.txt"), "bound\n", "utf8");
   bindWorktree(fixture, worktree);
