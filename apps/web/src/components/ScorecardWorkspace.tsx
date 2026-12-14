@@ -55,6 +55,38 @@ export interface ScorecardViewProps {
   onOpenTranscript: (sessionRef: string) => void;
 }
 
+/** 只要求最低限度的欄位，讓 api 與渲染測試的假資料都能直接傳進來。 */
+export interface WorkProjectLookup {
+  listProjects: () => Promise<{ projects: Array<{ projectId: string }> }>;
+  listWorks: (
+    projectId: string,
+    params: { status?: string; search?: string },
+  ) => Promise<{ items: Array<{ id: string }> }>;
+}
+
+/**
+ * 找出工作真正所屬的專案：先看遙測紀錄帶的 projectId；沒有遙測紀錄時逐專案搜尋工作清單，
+ * 避免用目前選取的專案去開跨專案的工作（會開錯專案或找不到工作）。
+ */
+export async function resolveWorkProjectId(
+  workId: string,
+  telemetry: TelemetryRunsPayload | null,
+  lookup: WorkProjectLookup,
+): Promise<string | null> {
+  const run = telemetry?.runs.find((item) => item.workId === workId);
+  if (run?.projectId) return run.projectId;
+
+  const { projects } = await lookup.listProjects();
+  for (const project of projects) {
+    const { items } = await lookup.listWorks(project.projectId, {
+      status: "all",
+      search: workId,
+    });
+    if (items.some((item) => item.id === workId)) return project.projectId;
+  }
+  return null;
+}
+
 function formatScore(value: number | null): string {
   return value === null ? "—" : value.toFixed(1);
 }
@@ -375,14 +407,17 @@ export function ScorecardWorkspace({
     else setOrchestratorGroups(next);
   };
 
-  const openWork = (workId: string) => {
-    const run = telemetry?.runs.find((item) => item.workId === workId);
-    const targetProject = run?.projectId ?? projectId;
-    if (!targetProject) {
-      onNotify("找不到這筆工作所屬的專案。", true);
-      return;
+  const openWork = async (workId: string) => {
+    try {
+      const targetProject = await resolveWorkProjectId(workId, telemetry, api);
+      if (!targetProject) {
+        onNotify("找不到這筆工作所屬的專案。", true);
+        return;
+      }
+      onOpenWork(targetProject, workId);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "開啟工作失敗。", true);
     }
-    onOpenWork(targetProject, workId);
   };
 
   return (
@@ -501,7 +536,7 @@ export function ScorecardWorkspace({
           setSelectedWorkId(null);
         }}
         onSelectWork={setSelectedWorkId}
-        onOpenWork={openWork}
+        onOpenWork={(workId) => void openWork(workId)}
         onOpenTranscript={onOpenTranscript}
       />
     </div>

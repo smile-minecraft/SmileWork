@@ -1,11 +1,18 @@
 import { useState } from "react";
 import { ChevronDown, ChevronUp, CircleAlert } from "lucide-react";
 import { formatRelativeTime, STATUS_LABELS } from "../lib/format";
-import type { LiveAgent, LiveAgentsSnapshot, LiveAgentTask } from "../lib/types";
+import type { LiveAgent, LiveAgentsSnapshot, LiveAgentTask, WorkStatus } from "../lib/types";
 import { useNow } from "../lib/useNow";
 import type { ConnectionState } from "../lib/useRealtime";
 
 const EXPANDED_KEY = "smilework-ui-agents-expanded";
+
+/** 已結案的工作不會再持有租約；殘留的 leaseExpiresAt 不能拿來顯示過期警示。 */
+const CLOSED_WORK_STATUSES: readonly WorkStatus[] = ["done", "cancelled"];
+
+export function isClosedWorkStatus(status: string): boolean {
+  return (CLOSED_WORK_STATUSES as readonly string[]).includes(status);
+}
 
 interface LiveAgentsProps {
   snapshot: LiveAgentsSnapshot | null;
@@ -227,7 +234,8 @@ function TaskRow({
   selected: boolean;
   onOpen: () => void;
 }) {
-  const lease = formatLeaseRemaining(task.leaseExpiresAt, now);
+  // 已結案（done／cancelled）的工作不再有租約，即使欄位還留著過去時間也不該掛過期警示。
+  const lease = isClosedWorkStatus(task.status) ? null : formatLeaseRemaining(task.leaseExpiresAt, now);
   const expired = lease === "租約已過期";
   const worktree = shortWorktreePath(task.worktreePath);
   const hasSwarmMeta = Boolean(task.workerSessionId || worktree || lease);

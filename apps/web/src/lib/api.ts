@@ -17,8 +17,8 @@ import type {
   SignalScope,
   SignalStatus,
   SignalView,
-  TranscriptHit,
-  TranscriptTurn,
+  TranscriptSearchPayload,
+  TranscriptSessionPayload,
   TelemetryRunsPayload,
   WorkDetailPayload,
   WorkItemView,
@@ -356,10 +356,7 @@ export const api = {
     if (params.projectPath) qs.set("projectPath", params.projectPath);
     if (params.source) qs.set("source", params.source);
     qs.set("limit", String(params.limit ?? 20));
-    return request<{
-      hits: TranscriptHit[];
-      index: { ready: boolean; building: boolean; lastIndexedAt: string | null };
-    }>(`/api/transcripts/search?${qs.toString()}`);
+    return request<TranscriptSearchPayload>(`/api/transcripts/search?${qs.toString()}`);
   },
 
   readTranscriptSession: (sessionRef: string, fromTurn = 1, maxTurns = 15) => {
@@ -368,13 +365,6 @@ export const api = {
       fromTurn: String(fromTurn),
       maxTurns: String(maxTurns),
     });
-    return request<{
-      sessionRef: string;
-      source: string;
-      projectPath: string | null;
-      turns: TranscriptTurn[];
-      nextTurn: number | null;
-      truncated: boolean;
-    }>(`/api/transcripts/session?${qs.toString()}`);
+    return request<TranscriptSessionPayload>(`/api/transcripts/session?${qs.toString()}`);
   },
 };

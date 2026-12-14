@@ -2,10 +2,29 @@
 // 改由 apps/web 的 test 指令明確指定執行。
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { LiveAgents } from "../../src/components/LiveAgents";
-import { ScorecardView } from "../../src/components/ScorecardWorkspace";
-import { WorkTelemetryPanel } from "../../src/components/WorkInspector";
-import type { LiveAgentsSnapshot, ScoreReport, TelemetryRunSummary } from "../../src/lib/types";
+import { LiveAgents, isClosedWorkStatus } from "../../src/components/LiveAgents";
+import { ScorecardView, resolveWorkProjectId } from "../../src/components/ScorecardWorkspace";
+import {
+  WorkContinuityPanel,
+  WorkTelemetryPanel,
+  buildEvidenceUpdate,
+  latestEvidenceIds,
+  normalizePriority,
+} from "../../src/components/WorkInspector";
+import {
+  TranscriptHitList,
+  TranscriptSessionView,
+  TranscriptsWorkspace,
+  sessionSourceLabel,
+} from "../../src/components/TranscriptsWorkspace";
+import type {
+  LiveAgentsSnapshot,
+  ScoreReport,
+  TelemetryRunSummary,
+  TelemetryRunsPayload,
+  TranscriptSearchPayload,
+  TranscriptSessionPayload,
+} from "../../src/lib/types";
 
 const noop = () => {};
 
@@ -288,5 +307,335 @@ describe("WorkInspector 遙測區塊", () => {
     expect(html).toContain("uncached 1,234");
     expect(html).toContain("duration 3200ms");
     expect(html).toContain("workbee:ses_workbee_123");
+  });
+});
+
+describe("TranscriptsWorkspace 對齊後端回應契約", () => {
+  // 真實 GET /api/transcripts/search 的 data：results 陣列，命中文字在 text（不是 hits／snippet）。
+  const searchPayload: TranscriptSearchPayload = {
+    query: "驗證閘門",
+    count: 1,
+    results: [
+      {
+        source: "workbee",
+        sessionRef: "workbee:ses_abc123",
+        projectPath: "/repo/SmileWork",
+        turn: 4,
+        role: "assistant",
+        text: "…[驗證閘門] 收緊了 scopePaths 的檢查…",
+        at: "2026-12-05T00:00:02.000Z",
+      },
+    ],
+    hasMore: false,
+    indexing: false,
+    filters: { source: "workbee", project: "/repo/SmileWork", since: null, limit: 30 },
+    index: {
+      ready: true,
+      building: false,
+      started: true,
+      lastIndexedAt: "2026-12-05T00:00:00.000Z",
+      sessions: 3,
+    },
+    warnings: [{ source: "claude", message: "無法解析", occurrences: 2 }],
+  };
+
+  // 真實 GET /api/transcripts/session 的 data：訊息在 entries（不是 turns）。
+  const sessionPayload: TranscriptSessionPayload = {
+    sessionRef: "workbee:ses_abc123",
+    source: "workbee",
+    projectPath: "/repo/SmileWork",
+    fromTurn: 1,
+    maxTurns: 15,
+    maxChars: 30000,
+    entries: [
+      { turn: 1, role: "user", text: "請修掉白屏", at: "2026-12-05T00:00:01.000Z" },
+      {
+        turn: 2,
+        role: "tool",
+        text: "read_file",
+        toolName: "read_file",
+        at: "2026-12-05T00:00:02.000Z",
+      },
+    ],
+    returnedChars: 32,
+    truncated: true,
+    truncatedBy: "turns",
+    nextTurn: 3,
+  };
+
+  test("命中清單讀 results[].text，不再讀不存在的 snippet", () => {
+    const html = renderToStaticMarkup(
+      <TranscriptHitList
+        results={searchPayload.results}
+        activeSessionRef={null}
+        emptyMessage="找不到符合關鍵字的對話片段。"
+        onOpen={noop}
+      />,
+    );
+
+    expect(html).toContain("workbee · #4 (assistant)");
+    expect(html).toContain("[驗證閘門] 收緊了 scopePaths 的檢查");
+    expect(html).not.toContain("undefined");
+  });
+
+  test("對話視圖讀 entries，並提供後續回合載入", () => {
+    const html = renderToStaticMarkup(
+      <TranscriptSessionView
+        session={sessionPayload}
+        loadingMore={false}
+        onBack={noop}
+        onLoadMore={noop}
+      />,
+    );
+
+    expect(html).toContain("workbee 對話紀錄");
+    expect(html).toContain("workbee:ses_abc123");
+    expect(html).toContain("請修掉白屏");
+    expect(html).toContain("(read_file)");
+    expect(html).toContain("載入後續回合（從 #3）");
+    expect(html).not.toContain("undefined");
+  });
+
+  test("搜尋結果為空時區分索引狀態，不亂講找不到", () => {
+    const html = renderToStaticMarkup(
+      <TranscriptHitList
+        results={[]}
+        activeSessionRef={null}
+        emptyMessage="對話索引尚未建立，請先執行一次 transcripts index 後再搜尋。"
+        onOpen={noop}
+      />,
+    );
+
+    expect(html).toContain("對話索引尚未建立");
+    expect(html).not.toContain("找不到符合關鍵字的對話片段。");
+  });
+
+  test("來源下拉選單補上 workbee 選項", () => {
+    const html = renderToStaticMarkup(
+      <TranscriptsWorkspace projectPath="/repo/SmileWork" onNotify={noop} />,
+    );
+
+    expect(html).toContain('<option value="workbee">WorkBee</option>');
+  });
+
+  test("後端沒帶 source 時退回 sessionRef 的來源前綴", () => {
+    expect(sessionSourceLabel({ sessionRef: "codex:ses_1" })).toBe("codex");
+    expect(sessionSourceLabel({ source: "pi", sessionRef: "codex:ses_1" })).toBe("pi");
+  });
+});
+
+describe("LiveAgents 已結案工作不掛租約過期警示", () => {
+  const snapshotFor = (status: "done" | "in_progress"): LiveAgentsSnapshot => {
+    const now = Date.now();
+    return {
+      generatedAt: new Date(now).toISOString(),
+      windowMinutes: 30,
+      agents: [
+        {
+          actor: "workbee",
+          model: "test-model",
+          lastActivityAt: new Date(now).toISOString(),
+          tasks: [
+            {
+              projectId: "proj-1",
+              projectName: "SmileWork",
+              projectPath: "/repo/SmileWork",
+              workId: "work-lease-1",
+              title: "租約欄位殘留過去時間的工作",
+              status,
+              lastActivityAt: new Date(now).toISOString(),
+              lastSummary: null,
+              workerSessionId: "ses_lease_123",
+              worktreePath: "/repo/SmileWork/.worktree/fix/lease",
+              leaseExpiresAt: new Date(now - 60_000).toISOString(),
+            },
+          ],
+        },
+      ],
+    };
+  };
+
+  const renderAgents = (status: "done" | "in_progress") =>
+    renderToStaticMarkup(
+      <LiveAgents
+        snapshot={snapshotFor(status)}
+        failed={false}
+        connectionState="connected"
+        selectedWorkId={null}
+        onOpenTask={noop}
+        onRetry={noop}
+        initialExpanded
+      />,
+    );
+
+  test("已結案（done）不顯示租約已過期與 lease-expired", () => {
+    const html = renderAgents("done");
+
+    expect(html).toContain("租約欄位殘留過去時間的工作");
+    expect(html).not.toContain("租約已過期");
+    expect(html).not.toContain("lease-expired");
+    // session 與 worktree 仍要看得到。
+    expect(html).toContain("ses_lease_123");
+    expect(html).toContain("fix/lease");
+  });
+
+  test("未結案（in_progress）租約過期仍顯示紅色警示", () => {
+    const html = renderAgents("in_progress");
+
+    expect(html).toContain("租約已過期");
+    expect(html).toContain("lease-expired");
+  });
+
+  test("isClosedWorkStatus 只認 done 與 cancelled", () => {
+    expect(isClosedWorkStatus("done")).toBe(true);
+    expect(isClosedWorkStatus("cancelled")).toBe(true);
+    expect(isClosedWorkStatus("in_progress")).toBe(false);
+    expect(isClosedWorkStatus("blocked")).toBe(false);
+    expect(isClosedWorkStatus("open")).toBe(false);
+  });
+});
+
+describe("WorkInspector 證據、交接與舊資料相容", () => {
+  test("新增證據的 PATCH 不帶 takeover，不會把 owner 踢掉", () => {
+    const payload = buildEvidenceUpdate({
+      expectedVersion: 7,
+      kind: "note",
+      summary: "補一筆筆記",
+      output: "",
+    });
+
+    expect("takeover" in payload).toBe(false);
+    expect(payload.expectedVersion).toBe(7);
+    expect(payload.evidence).toHaveLength(1);
+    expect(payload.evidence[0]).toMatchObject({ kind: "note", summary: "補一筆筆記" });
+    expect(payload.evidence[0]?.output).toBeUndefined();
+    expect(payload.evidence[0]?.details).toBeUndefined();
+  });
+
+  test("handoff 與 ruling 帶上後端需要的 details 欄位", () => {
+    const handoff = buildEvidenceUpdate({
+      expectedVersion: 1,
+      kind: "handoff",
+      summary: "交接",
+      output: "目前進度：修到一半",
+    });
+    expect(handoff.evidence[0]?.details).toEqual({ currentState: "目前進度：修到一半" });
+
+    const ruling = buildEvidenceUpdate({
+      expectedVersion: 1,
+      kind: "ruling",
+      summary: "結案改取最新 3 筆",
+      output: "舊的 slice(0, 3) 取到最舊的",
+    });
+    expect(ruling.evidence[0]?.details).toEqual({
+      decision: "結案改取最新 3 筆",
+      rationale: "舊的 slice(0, 3) 取到最舊的",
+    });
+  });
+
+  test("結案引用最新 3 筆證據，不是最舊 3 筆", () => {
+    const evidence = ["ev-1", "ev-2", "ev-3", "ev-4", "ev-5"].map((evidenceId) => ({
+      evidenceId,
+    }));
+
+    expect(latestEvidenceIds(evidence)).toEqual(["ev-3", "ev-4", "ev-5"]);
+  });
+
+  test("畫面顯示最新交接與 rulings 區塊", () => {
+    const html = renderToStaticMarkup(
+      <WorkContinuityPanel
+        handoff={{
+          currentState: "已修好 TranscriptsWorkspace 契約，待補測試",
+          decisions: ["不改後端 routes.ts"],
+          nextSteps: ["補渲染測試"],
+          unverified: ["apps/web 測試尚未執行"],
+          actor: "workbee",
+          actorModel: "test-model",
+          createdAt: "2026-12-05T00:00:00.000Z",
+        }}
+        rulings={[
+          {
+            decision: "結案改取最新 3 筆證據",
+            rationale: "證據清單是舊到新排序",
+            costIfWrong: "引用到最舊的證據",
+            actor: "workbee",
+            actorModel: null,
+            createdAt: "2026-12-05T00:00:00.000Z",
+          },
+        ]}
+      />,
+    );
+
+    expect(html).toContain("最新交接紀錄（handoff）");
+    expect(html).toContain("已修好 TranscriptsWorkspace 契約，待補測試");
+    expect(html).toContain("做過的決定：不改後端 routes.ts");
+    expect(html).toContain("下一步：補渲染測試");
+    expect(html).toContain("還沒驗證：apps/web 測試尚未執行");
+    expect(html).toContain("局部決策（rulings，1 筆）");
+    expect(html).toContain("結案改取最新 3 筆證據");
+    expect(html).toContain("理由：證據清單是舊到新排序");
+    expect(html).toContain("錯了會怎樣：引用到最舊的證據");
+  });
+
+  test("沒有交接與決策時顯示空狀態而不是整塊消失", () => {
+    const html = renderToStaticMarkup(<WorkContinuityPanel handoff={null} rulings={[]} />);
+
+    expect(html).toContain("這筆工作還沒有交接紀錄。");
+    expect(html).toContain("這筆工作還沒有記錄決策。");
+  });
+
+  test("舊資料 priority=medium 會轉成後端接受的選項", () => {
+    expect(normalizePriority("medium")).toBe("normal");
+    expect(normalizePriority("high")).toBe("high");
+    expect(normalizePriority("low")).toBe("low");
+    expect(normalizePriority("critical")).toBe("high");
+    expect(normalizePriority(undefined)).toBe("normal");
+  });
+});
+
+describe("Scorecard 跨專案開啟工作", () => {
+  const emptyTelemetry: TelemetryRunsPayload = { runs: [], completedCommit: null };
+
+  test("沒有遙測紀錄時逐專案找出工作真正所屬的專案", async () => {
+    const searched: string[] = [];
+    const target = await resolveWorkProjectId("work-b-1", emptyTelemetry, {
+      listProjects: async () => ({
+        projects: [{ projectId: "proj-a" }, { projectId: "proj-b" }],
+      }),
+      listWorks: async (projectId, params) => {
+        searched.push(`${projectId}:${params.search ?? ""}`);
+        return { items: projectId === "proj-b" ? [{ id: "work-b-1" }] : [] };
+      },
+    });
+
+    expect(target).toBe("proj-b");
+    expect(searched).toEqual(["proj-a:work-b-1", "proj-b:work-b-1"]);
+  });
+
+  test("有遙測紀錄時直接用該筆的 projectId，不再掃專案清單", async () => {
+    let listed = false;
+    const target = await resolveWorkProjectId(
+      "work-a-1",
+      { runs: [{ ...baseRun, projectId: "proj-a", workId: "work-a-1" }], completedCommit: null },
+      {
+        listProjects: async () => {
+          listed = true;
+          return { projects: [] };
+        },
+        listWorks: async () => ({ items: [] }),
+      },
+    );
+
+    expect(target).toBe("proj-a");
+    expect(listed).toBe(false);
+  });
+
+  test("找不到工作時回 null，交呼叫端提示", async () => {
+    const target = await resolveWorkProjectId("work-missing", emptyTelemetry, {
+      listProjects: async () => ({ projects: [{ projectId: "proj-a" }] }),
+      listWorks: async () => ({ items: [] }),
+    });
+
+    expect(target).toBeNull();
   });
 });
