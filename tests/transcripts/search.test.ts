@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { openTranscriptIndex } from "../../src/transcripts/index-db.ts";
 import { buildTranscriptIndex } from "../../src/transcripts/indexer.ts";
 import { acquireBuildLock, buildLockPath, isBuildLockActive } from "../../src/transcripts/lock.ts";
@@ -196,6 +198,62 @@ describe("對話搜尋", () => {
         expect(error).toBeInstanceOf(SmileworkError);
         expect((error as SmileworkError).code).toBe("INVALID_INPUT");
       }
+    });
+  });
+
+  test("帶 project 篩選時搜得到 WorkBee 逐字稿", async () => {
+    await withTranscriptEnv("search-workbee-project", async (context) => {
+      const directory = join(context.root, "workbee-data", "transcripts");
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(
+        join(directory, "wb-search-1.jsonl"),
+        [
+          {
+            schemaVersion: 1,
+            ts: "2026-11-06T10:00:00.000Z",
+            sessionId: "wb-search-1",
+            runId: "wb_run_s1",
+            step: 1,
+            role: "user",
+            content: "worktree: /work/beta\n\n多租戶快取失效要怎麼重現",
+          },
+          {
+            schemaVersion: 1,
+            ts: "2026-11-06T10:00:05.000Z",
+            sessionId: "wb-search-1",
+            runId: "wb_run_s1",
+            step: 2,
+            role: "assistant",
+            content: "先看快取鍵有沒有帶 tenant id",
+          },
+        ]
+          .map((record) => JSON.stringify(record))
+          .join("\n") + "\n",
+        "utf8",
+      );
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: join(context.root, "workbee-data"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+
+      const hit = search(context, env, {
+        query: "快取鍵",
+        project: "/work/beta",
+        source: "workbee",
+      });
+      expect(hit.ok).toBe(true);
+      if (!hit.ok) return;
+      const hitData = hit.data as SearchData;
+      expect(hitData.results.length).toBeGreaterThan(0);
+      expect(hitData.results.every((result) => result.source === "workbee")).toBe(true);
+      expect(hitData.results.every((result) => result.projectPath === "/work/beta")).toBe(true);
+
+      const otherProject = search(context, env, { query: "快取鍵", project: "/work/alpha" });
+      expect(otherProject.ok).toBe(true);
+      if (!otherProject.ok) return;
+      expect((otherProject.data as SearchData).results).toHaveLength(0);
     });
   });
 });

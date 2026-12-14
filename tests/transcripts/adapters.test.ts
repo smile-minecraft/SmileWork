@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync } from "node:fs";
+import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildTranscriptIndex } from "../../src/transcripts/indexer.ts";
 import { readTranscriptSession } from "../../src/transcripts/read.ts";
@@ -21,6 +21,19 @@ function prepareWorkbeeDataDir(root: string): string {
   mkdirSync(join(dataDir, "transcripts"), { recursive: true });
   cpSync(fixturePath("workbee"), join(dataDir, "transcripts"), { recursive: true });
   return dataDir;
+}
+
+/** 依真實 WorkBee v0.4.0 逐字稿格式寫一份 session 檔，用來驗證未綁工單的 session。 */
+function writeWorkbeeTranscript(
+  root: string,
+  sessionId: string,
+  records: readonly Record<string, unknown>[],
+): string {
+  const directory = join(root, "workbee-data", "transcripts");
+  mkdirSync(directory, { recursive: true });
+  const file = join(directory, `${sessionId}.jsonl`);
+  writeFileSync(file, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`, "utf8");
+  return file;
 }
 
 describe("Claude Code adapter", () => {
@@ -425,6 +438,108 @@ describe("WorkBee adapter", () => {
       expect(messages).toContain("不是有效的 JSON 行");
       expect(messages).toContain("WorkBee transcript schemaVersion 不支援：2");
       expect(report.warnings.some((warning) => warning.source === "workbee")).toBe(true);
+    });
+  });
+
+  test("沒有 workId 與 null toolName 的 v0.4.0 紀錄照樣索引，不再整行丟棄", async () => {
+    await withTranscriptEnv("adapter-workbee-v04", async (context) => {
+      writeWorkbeeTranscript(context.root, "wb-acp-session", [
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T08:00:00.000Z",
+          sessionId: "wb-acp-session",
+          runId: "wb_run_9",
+          step: 1,
+          role: "user",
+          content: "沒有綁工單的 ACP session",
+        },
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T08:00:01.000Z",
+          sessionId: "wb-acp-session",
+          runId: "wb_run_9",
+          workId: null,
+          step: 2,
+          role: "assistant",
+          content: "先讀設定檔再動手",
+        },
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T08:00:02.000Z",
+          sessionId: "wb-acp-session",
+          runId: "wb_run_9",
+          step: 3,
+          role: "tool",
+          toolName: null,
+          content: "package.json: scripts",
+        },
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T08:00:03.000Z",
+          sessionId: "wb-acp-session",
+          runId: "wb_run_9",
+          workId: "work-gamma-1",
+          step: 4,
+          role: "assistant",
+          toolName: "edit",
+          content: "已補上設定",
+        },
+      ]);
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: join(context.root, "workbee-data"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+      expect(readIndexWarnings(context.dbPath)).toEqual([]);
+
+      const entries = readIndexEntries(context.dbPath, "workbee:wb-acp-session");
+      expect(entries.map((entry) => entry.role)).toEqual(["user", "assistant", "tool", "assistant"]);
+      expect(entries.map((entry) => entry.turn)).toEqual([1, 1, 1, 1]);
+      // 沒有 workId 時只剩 run 與 step，訊息本體仍然留得下來。
+      expect(entries[0]?.text).toBe("[run=wb_run_9 step=1] 沒有綁工單的 ACP session");
+      expect(entries[1]?.text).toBe("[run=wb_run_9 step=2] 先讀設定檔再動手");
+      expect(entries[2]?.tool_name).toBeNull();
+      expect(entries[2]?.text).toContain("package.json: scripts");
+      expect(entries[3]?.text).toBe("[work=work-gamma-1 run=wb_run_9 step=4] 已補上設定");
+      expect(entries[3]?.tool_name).toBe("edit");
+    });
+  });
+
+  test("user 訊息首部的 worktree 標頭會寫成 projectPath", async () => {
+    await withTranscriptEnv("adapter-workbee-worktree", async (context) => {
+      writeWorkbeeTranscript(context.root, "wb-worktree-session", [
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:00:00.000Z",
+          sessionId: "wb-worktree-session",
+          runId: "wb_run_10",
+          step: 1,
+          role: "user",
+          content: "worktree: /work/beta\nbranch: fix/cache\n\n請把快取失效修掉",
+        },
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:00:01.000Z",
+          sessionId: "wb-worktree-session",
+          runId: "wb_run_10",
+          step: 2,
+          role: "assistant",
+          content: "worktree: /work/other 不是標頭，不該改動專案歸屬",
+        },
+      ]);
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: join(context.root, "workbee-data"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+
+      const entries = readIndexEntries(context.dbPath, "workbee:wb-worktree-session");
+      expect(entries).toHaveLength(2);
+      expect(entries.every((entry) => entry.project_path === "/work/beta")).toBe(true);
     });
   });
 });

@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite";
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { withImmediateTransaction } from "../db/transaction.ts";
-import { smileworkTranscriptsPath } from "../shared/paths.ts";
+import { canonicalizePath, smileworkDatabasePath, smileworkTranscriptsPath } from "../shared/paths.ts";
+import { gitLocationFor } from "../project/git.ts";
 import { parseClaudeRecord } from "./adapters/claude.ts";
 import { parseCodexRecord } from "./adapters/codex.ts";
 import { parsePiRecord, projectPathFromSlug } from "./adapters/pi.ts";
@@ -10,6 +11,7 @@ import {
   createWorkbeeState,
   parseWorkbeeRecord,
   restoreWorkbeeState,
+  workbeeStateNeedsReplay,
 } from "./adapters/workbee.ts";
 import {
   countIndexableOpencodeMessages,
@@ -39,6 +41,7 @@ import {
 import { acquireBuildLock, buildLockPath } from "./lock.ts";
 import {
   isProjectExcluded,
+  normalizeProjectPath,
   readTranscriptConfig,
   transcriptConfigFingerprint,
   transcriptPaths,
@@ -89,6 +92,163 @@ const ADAPTERS: Record<(typeof JSONL_SOURCES)[number], AdapterDefinition> = {
     restoreState: (path, stored) => restoreWorkbeeState(path, stored),
   },
 };
+
+/**
+ * WorkBee 的逐字稿沒有 cwd，專案歸屬只能靠兩條線索回推：
+ * 1. `user` 訊息首部的 `worktree:` 標頭（adapter 已寫進 `state.projectPath`）；
+ * 2. 主資料庫 `run_telemetry` 同一個 `session_id` 的 `project_id`／`project_root`。
+ * 兩者常常都是 linked worktree 的路徑，因此再經 `project_worktrees`／`projects` 與 git
+ * 歸屬回主專案根目錄，`transcript_search` 的 `project` 篩選才對得上。
+ */
+class WorkbeeProjectResolver {
+  #mainDb: Database | null | undefined;
+  #projectRoots: Map<string, string> | undefined;
+  readonly #sessionCandidates = new Map<string, readonly string[]>();
+  readonly #gitRoots = new Map<string, string | undefined>();
+
+  constructor(
+    private readonly mainDbPath: string,
+    private readonly home: string,
+  ) {}
+
+  /** 沒有主資料庫時不會開啟任何連線；用完一律呼叫，讓連線跟著索引一起收掉。 */
+  close(): void {
+    this.#mainDb?.close();
+    this.#mainDb = null;
+    this.#projectRoots = undefined;
+    this.#sessionCandidates.clear();
+    this.#gitRoots.clear();
+  }
+
+  /** 回傳要寫進索引的專案根目錄；完全查不到線索時回 undefined。標頭優先，其次才是遙測。 */
+  resolve(sessionRef: string, headerPath: string | undefined): string | undefined {
+    const candidates: string[] = [];
+    if (headerPath) candidates.push(normalizeProjectPath(headerPath, this.home));
+    for (const candidate of this.#telemetryCandidates(sessionRef)) {
+      candidates.push(normalizeProjectPath(candidate, this.home));
+    }
+    if (candidates.length === 0) return undefined;
+    // 先看已登記的專案根目錄與 worktree，再問 git 這個路徑屬於哪個主 worktree。
+    for (const candidate of candidates) {
+      const known = this.#knownRoot(candidate);
+      if (known) return known;
+    }
+    for (const candidate of candidates) {
+      const gitRoot = this.#gitRoot(candidate);
+      if (gitRoot) return this.#knownRoot(gitRoot) ?? gitRoot;
+    }
+    // 都不認得時保留原路徑（例如沒有 projects 資料表的獨立 repo）。
+    return candidates[0];
+  }
+
+  /** 同一個 session_id 的遙測紀錄依結束時間排；同一 session 重跑時以最新一筆為準。 */
+  #telemetryCandidates(sessionRef: string): readonly string[] {
+    const cached = this.#sessionCandidates.get(sessionRef);
+    if (cached) return cached;
+    const candidates: string[] = [];
+    const sessionId = sessionRef.startsWith("workbee:")
+      ? sessionRef.slice("workbee:".length)
+      : sessionRef;
+    const db = this.#openMainDb();
+    if (db && sessionId) {
+      try {
+        const rows = db
+          .query<
+            {
+              project_id: string | null;
+              project_root: string | null;
+              worktree_path: string | null;
+            },
+            [string]
+          >(
+            `SELECT project_id, project_root, worktree_path FROM run_telemetry
+              WHERE session_id = ? ORDER BY ended_at DESC LIMIT 5`,
+          )
+          .all(sessionId);
+        for (const row of rows) {
+          const projectRoot = row.project_id ? this.#projectRoot(row.project_id) : undefined;
+          if (projectRoot) candidates.push(projectRoot);
+          if (row.project_root) candidates.push(row.project_root);
+          if (row.worktree_path) candidates.push(row.worktree_path);
+        }
+      } catch {
+        // 主資料庫還沒有 run_telemetry（舊版或尚未匯入遙測）就當作沒有線索。
+      }
+    }
+    this.#sessionCandidates.set(sessionRef, candidates);
+    return candidates;
+  }
+
+  #projectRoot(projectId: string): string | undefined {
+    const db = this.#openMainDb();
+    if (!db) return undefined;
+    try {
+      const row = db
+        .query<{ root_path: string }, [string]>(
+          "SELECT root_path FROM projects WHERE project_id = ?",
+        )
+        .get(projectId);
+      return row?.root_path ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 目錄 → 主專案根目錄；keys 同時收正規化與 realpath 兩種寫法，查詢端不必先決定比哪一種。 */
+  #projectRootsMap(): Map<string, string> {
+    if (this.#projectRoots) return this.#projectRoots;
+    const map = new Map<string, string>();
+    const db = this.#openMainDb();
+    if (db) {
+      try {
+        const rows = db
+          .query<{ root_path: string; path: string }, []>(
+            `SELECT root_path, root_path AS path FROM projects
+             UNION ALL
+             SELECT p.root_path AS root_path, w.worktree_path AS path
+               FROM project_worktrees w JOIN projects p ON p.project_id = w.project_id`,
+          )
+          .all();
+        for (const row of rows) {
+          for (const key of new Set([row.path, canonicalizePath(row.path)])) {
+            if (!map.has(key)) map.set(key, row.root_path);
+          }
+        }
+      } catch {
+        // 舊資料庫沒有 projects／project_worktrees 時只能靠 git 與原始路徑。
+      }
+    }
+    this.#projectRoots = map;
+    return map;
+  }
+
+  #knownRoot(path: string): string | undefined {
+    const roots = this.#projectRootsMap();
+    return roots.get(path) ?? roots.get(canonicalizePath(path));
+  }
+
+  #gitRoot(path: string): string | undefined {
+    if (this.#gitRoots.has(path)) return this.#gitRoots.get(path);
+    // 不存在的目錄不必 spawn git；真實的 worktree 才會走到這一步。
+    const root = existsSync(path) ? (gitLocationFor(path)?.mainWorktreePath ?? undefined) : undefined;
+    this.#gitRoots.set(path, root);
+    return root;
+  }
+
+  #openMainDb(): Database | null {
+    if (this.#mainDb !== undefined) return this.#mainDb;
+    let db: Database | null = null;
+    if (existsSync(this.mainDbPath)) {
+      try {
+        db = new Database(this.mainDbPath, { readonly: true });
+      } catch {
+        db = null;
+      }
+    }
+    this.#mainDb = db;
+    return db;
+  }
+}
 
 export interface FileBuildReport {
   readonly source: TranscriptSource;
@@ -193,6 +353,11 @@ export function buildTranscriptIndex(options: BuildOptions = {}): BuildReport {
   const warnings = createWarningCollector();
   const errors = createWarningCollector();
   const touch = (): void => lock.touch();
+  // WorkBee 逐字稿沒有 cwd，專案歸屬要對照主資料庫的 run_telemetry 與 projects。
+  const workbeeProjects = new WorkbeeProjectResolver(
+    smileworkDatabasePath(env),
+    env.HOME ?? "",
+  );
 
   try {
     lock.touch();
@@ -214,7 +379,17 @@ export function buildTranscriptIndex(options: BuildOptions = {}): BuildReport {
                 ? paths.workbeeDir
                 : paths.piDir;
         // 外接碟未掛載時 workbeeDir 不存在，collectJsonlFiles 會直接跳過。
-        collectJsonlFiles(db, source, root, config, files, warnings, errors, touch);
+        collectJsonlFiles(
+          db,
+          source,
+          root,
+          config,
+          files,
+          warnings,
+          errors,
+          touch,
+          workbeeProjects,
+        );
       }
 
       let opencode = { sessions: 0, changedMessages: 0, addedEntries: 0 };
@@ -247,6 +422,7 @@ export function buildTranscriptIndex(options: BuildOptions = {}): BuildReport {
       db.close();
     }
   } finally {
+    workbeeProjects.close();
     lock.release();
   }
 }
@@ -279,6 +455,7 @@ function collectJsonlFiles(
   warnings: WarningCollector,
   errors: WarningCollector,
   touch: () => void,
+  workbeeProjects: WorkbeeProjectResolver,
 ): void {
   if (!existsSync(root)) return;
   const discovered = discoverJsonlFiles(root);
@@ -287,7 +464,7 @@ function collectJsonlFiles(
   for (const path of discovered) {
     touch();
     try {
-      files.push(processJsonlFile(db, source, path, config, warnings));
+      files.push(processJsonlFile(db, source, path, config, warnings, workbeeProjects));
     } catch (error) {
       errors.add(source, `${path}：${messageOf(error)}`);
     }
@@ -334,14 +511,14 @@ function processJsonlFile(
   path: string,
   config: TranscriptConfig,
   warnings: WarningCollector,
+  workbeeProjects: WorkbeeProjectResolver,
 ): FileBuildReport {
   const adapter = ADAPTERS[source];
   const stat = statSync(path);
   const mtimeMs = Math.trunc(stat.mtimeMs);
   const prior = getSourceFileRow(db, source, path);
-  const priorState = prior
-    ? adapter.restoreState(path, parseStateJson(prior.state_json))
-    : null;
+  const priorStateJson = parseStateJson(prior?.state_json);
+  const priorState = prior ? adapter.restoreState(path, priorStateJson) : null;
   const priorProjectPath = priorState?.projectPath ?? prior?.project_path ?? undefined;
 
   if (priorProjectPath && isProjectExcluded(priorProjectPath, config.excludeProjects)) {
@@ -369,8 +546,10 @@ function processJsonlFile(
     };
   }
 
+  // WorkBee 放寬解析契約後，舊版 state 的 offset 不能沿用，必須整份重讀一次。
+  const replay = source === "workbee" && prior !== null && workbeeStateNeedsReplay(priorStateJson);
   const unchanged =
-    prior !== null && stat.size === prior.offset_bytes && mtimeMs === prior.mtime_ms;
+    !replay && prior !== null && stat.size === prior.offset_bytes && mtimeMs === prior.mtime_ms;
   if (unchanged) {
     return {
       source,
@@ -385,6 +564,7 @@ function processJsonlFile(
 
   const reset =
     prior === null ||
+    replay ||
     stat.size < prior.offset_bytes ||
     (stat.size === prior.offset_bytes && mtimeMs !== prior.mtime_ms);
 
@@ -403,9 +583,7 @@ function processJsonlFile(
   }
 
   const offset = reset ? 0 : (prior?.offset_bytes ?? 0);
-  const state = reset
-    ? adapter.createState(path)
-    : adapter.restoreState(path, parseStateJson(prior?.state_json));
+  const state = reset ? adapter.createState(path) : adapter.restoreState(path, priorStateJson);
   const buffer = readFromOffset(path, offset, stat.size);
   const lastNewline = buffer.lastIndexOf(0x0a);
   if (lastNewline < 0) {
@@ -453,6 +631,12 @@ function processJsonlFile(
     if (!result) continue;
     if (result.warning) increment(fileWarnings, result.warning);
     entries.push(...result.entries);
+  }
+
+  if (source === "workbee") {
+    // 標頭或遙測指向 worktree 時，一律歸屬回主專案根目錄再寫進索引。
+    const projectPath = workbeeProjects.resolve(state.sessionRef, state.projectPath);
+    if (projectPath) state.projectPath = projectPath;
   }
 
   if (state.projectPath && isProjectExcluded(state.projectPath, config.excludeProjects)) {
