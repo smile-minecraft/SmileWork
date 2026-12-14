@@ -131,6 +131,48 @@ describe("驗證合約設定檔的讀取", () => {
     });
   });
 
+  test("required 的 cwd 會正規化成相對路徑", async () => {
+    await withProject((root) => {
+      writeConfig(root, {
+        version: 1,
+        contracts: [
+          {
+            name: "子套件",
+            paths: ["packages/app/**"],
+            required: [{ runner: "bun", script: "test", cwd: "./packages/app/" }],
+          },
+        ],
+      });
+
+      const loaded = loadVerificationContracts(root);
+      if (!loaded.ok) throw new Error(loaded.error.reason);
+      expect(loaded.contracts[0]?.required[0]).toEqual({
+        runner: "bun",
+        script: "test",
+        args: [],
+        cwd: "packages/app",
+      });
+    });
+  });
+
+  test("required 的 cwd 不接受絕對路徑或跳出專案的相對路徑", async () => {
+    for (const cwd of ["/etc", "../outside", "packages/../../outside"]) {
+      await withProject((root) => {
+        writeConfig(root, {
+          version: 1,
+          contracts: [
+            {
+              name: "壞 cwd",
+              paths: ["src/**"],
+              required: [{ runner: "bun", script: "test", cwd }],
+            },
+          ],
+        });
+        expect(loadVerificationContracts(root).ok).toBe(false);
+      });
+    }
+  });
+
   test("空的 contracts 陣列仍是合法設定，只是沒有合約", async () => {
     await withProject((root) => {
       writeConfig(root, { version: 1, contracts: [] });
@@ -335,6 +377,13 @@ describe("合約路徑比對", () => {
       contracts[1]!,
     ]);
   });
+
+  test("glob 對資料夾與 glob 對 glob 的重疊都會命中", () => {
+    expect(matchingContracts(contracts, ["src/verify/*.ts"])).toEqual([contracts[0]!]);
+    expect(matchingContracts(contracts, ["src/verify/**/*.ts"])).toEqual([contracts[0]!]);
+    expect(matchingContracts(contracts, ["src/verify"])).toEqual([contracts[0]!]);
+    expect(matchingContracts(contracts, ["src/verifyx/**"])).toEqual([]);
+  });
 });
 
 describe("合約驗證證據比對", () => {
@@ -425,6 +474,72 @@ describe("合約驗證證據比對", () => {
     expect(
       missingContractVerifications(contracts, [evidence({ treeFingerprint: "abc" })], null),
     ).toHaveLength(2);
+  });
+
+  test("證據的 cwd 必須是專案根目錄", () => {
+    const satisfied = [
+      evidence({ evidenceId: "e1", cwd: "/repo" }),
+      evidence({
+        evidenceId: "e2",
+        runner: "script",
+        script: "verify",
+        cwd: "/repo/",
+      }),
+    ];
+    expect(
+      missingContractVerifications(contracts, satisfied, "fingerprint-current", { root: "/repo" }),
+    ).toEqual([]);
+  });
+
+  test("在子目錄執行的證據不能冒充根目錄的完整驗證", () => {
+    expect(
+      missingContractVerifications(
+        contracts,
+        [evidence({ cwd: "/repo/subpkg" })],
+        "fingerprint-current",
+        { root: "/repo" },
+      ),
+    ).toHaveLength(2);
+  });
+
+  test("合約指定 cwd 時證據必須在該相對目錄執行", () => {
+    const scoped = [
+      contract({
+        name: "子套件",
+        required: [{ runner: "bun", script: "test", args: [], cwd: "packages/app" }],
+      }),
+    ];
+    expect(
+      missingContractVerifications(
+        scoped,
+        [evidence({ cwd: "/repo/packages/app" })],
+        "fingerprint-current",
+        { root: "/repo" },
+      ),
+    ).toEqual([]);
+    expect(
+      missingContractVerifications(scoped, [evidence({ cwd: "/repo" })], "fingerprint-current", {
+        root: "/repo",
+      }),
+    ).toHaveLength(1);
+  });
+
+  test("有 cwd 的證據在沒有根目錄可比對時不算數", () => {
+    expect(
+      missingContractVerifications(
+        contracts,
+        [evidence({ cwd: "/repo" })],
+        "fingerprint-current",
+      ),
+    ).toHaveLength(2);
+  });
+
+  test("沒有記錄 cwd 的舊證據沿用既有行為", () => {
+    expect(
+      missingContractVerifications(contracts, [evidence()], "fingerprint-current", {
+        root: "/repo",
+      }),
+    ).toHaveLength(1);
   });
 
   test("verify_run 建議參數省略直接 runner 的空 script", () => {

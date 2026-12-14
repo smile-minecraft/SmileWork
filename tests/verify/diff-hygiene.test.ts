@@ -12,6 +12,12 @@ import {
 import { createGitRepo } from "../helpers/git.ts";
 import { withTempDir } from "../helpers/temp.ts";
 
+// 測試夾具要放進 diff 的內容就是規則要抓的字串，用組合的方式產生，
+// 避免測試檔本身被 diff 衛生規則命中。
+const TS_IGNORE_LINE = ["// @ts", "-ignore"].join("");
+const TS_EXPECT_ERROR_LINE = ["// @ts", "-expect-error"].join("");
+const SKIP_CALL_LINE = ["it.s", 'kip("x", () => {});'].join("");
+
 function git(cwd: string, args: string[]): string {
   const result = Bun.spawnSync(["git", ...args], {
     cwd,
@@ -86,6 +92,56 @@ describe("規則掃描", () => {
     ].join("\n");
     expect(scanUnifiedDiff(diff)).toEqual([
       { rule: "ts-expect-error", path: "src/a.ts", line: 4, snippet: "// @ts-expect-error 新增" },
+    ]);
+  });
+
+  test("hunk 內新增的 ++ /dev/null 不會清空目前檔案路徑", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -0,0 +1,3 @@",
+      "+++ /dev/null",
+      `+${TS_IGNORE_LINE}`,
+      "+export const cheat = 1;",
+    ].join("\n");
+    expect(scanUnifiedDiff(diff)).toEqual([
+      { rule: "ts-ignore", path: "src/a.ts", line: 2, snippet: TS_IGNORE_LINE },
+    ]);
+  });
+
+  test("hunk 內新增的 +++ 行不會竄改目前檔案路徑與行號", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,0 +1,3 @@",
+      "+++ b/forged.ts",
+      "+const list = [1, 2, 3];",
+      `+${SKIP_CALL_LINE}`,
+    ].join("\n");
+    expect(scanUnifiedDiff(diff)).toEqual([
+      { rule: "test-skip", path: "src/a.ts", line: 3, snippet: SKIP_CALL_LINE },
+    ]);
+  });
+
+  test("hunk 行數用完之後才解析下一個檔案的 header", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,1 +1,2 @@",
+      " const keep = 1;",
+      `+${TS_EXPECT_ERROR_LINE}`,
+      "diff --git a/src/b.ts b/src/b.ts",
+      "--- a/src/b.ts",
+      "+++ b/src/b.ts",
+      "@@ -2,0 +3,1 @@",
+      `+${TS_IGNORE_LINE}`,
+    ].join("\n");
+    expect(scanUnifiedDiff(diff)).toEqual([
+      { rule: "ts-expect-error", path: "src/a.ts", line: 2, snippet: TS_EXPECT_ERROR_LINE },
+      { rule: "ts-ignore", path: "src/b.ts", line: 3, snippet: TS_IGNORE_LINE },
     ]);
   });
 });

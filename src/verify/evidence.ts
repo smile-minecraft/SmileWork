@@ -221,7 +221,9 @@ function trailingSameErrors(
 
 /**
  * 迴圈熔斷規則：
- * A. 連續 3 次失敗、錯誤簽章相同，且期間出現至少 2 個不同的工作區指紋（一直改檔卻噴同一個錯）。
+ * A. 連續 3 次失敗、錯誤簽章相同，且這整段期間出現至少 2 個不同的工作區指紋
+ *    （一直改檔卻噴同一個錯）。指紋涵蓋整段相同錯誤，不是只看最後 3 筆；完全拿不到
+ *    指紋時（非 git 專案）無法證明沒有改檔，同樣視為迴圈而熔斷。
  * B. 設了 maxVerifyAttempts，連續失敗或累計失敗次數達到上限仍未通過。
  */
 export function evaluateLoopBreaker(
@@ -247,21 +249,22 @@ export function evaluateLoopBreaker(
     streak += 1;
   }
 
-  const recentFailures = history.slice(-streak);
-  const lastThree = recentFailures.slice(-REPEATED_ERROR_THRESHOLD);
-  const sameSignature =
-    lastThree.length === REPEATED_ERROR_THRESHOLD &&
-    options.errorSignature !== null &&
-    lastThree.every((attempt) => attempt.errorSignature === options.errorSignature);
-  const fingerprints = new Set(
-    lastThree
-      .map((attempt) => attempt.treeFingerprint)
-      .filter((fingerprint): fingerprint is string => typeof fingerprint === "string"),
-  );
+  // 規則 A 的視窗是整段連續相同錯誤，不是最後 3 筆：中間改過檔就算數。
+  const fingerprints = new Set<string>();
+  for (
+    let index = history.length - 1;
+    index >= 0 && index >= history.length - consecutiveSameErrors;
+    index--
+  ) {
+    const fingerprint = history[index]!.treeFingerprint;
+    if (typeof fingerprint === "string") fingerprints.add(fingerprint);
+  }
 
   let reason: LoopBreakerReason | null = null;
-  if (fingerprints.size >= 2) {
-    if (streak >= REPEATED_ERROR_THRESHOLD && sameSignature) reason = "repeated-same-error";
+  if (consecutiveSameErrors >= REPEATED_ERROR_THRESHOLD) {
+    // 指紋變過（>= 2 個）代表一直改檔卻噴同一個錯；完全沒有指紋可用時
+    // （非 git 專案）無法證明工作區沒變，一樣熔斷，不能因此永不熔斷。
+    if (fingerprints.size >= 2 || fingerprints.size === 0) reason = "repeated-same-error";
   }
   const maxVerifyAttempts = options.maxVerifyAttempts;
   if (
