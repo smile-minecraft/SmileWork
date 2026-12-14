@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { command as hooksCommand } from "../../src/cli/commands/hooks.ts";
 import { appendTrailer, formatTrailer, hasTrailer } from "../../src/cli/hooks/trailer.ts";
 import { openDatabase } from "../../src/db/index.ts";
 import type { Actor } from "../../src/domain/actor.ts";
@@ -21,6 +22,7 @@ import {
   runCli,
   runGit,
   withCliEnvironment,
+  type CliEnvironment,
 } from "./helpers.ts";
 
 interface HookPayloadState {
@@ -918,6 +920,71 @@ describe("commit message trailer 的插入位置", () => {
       });
       expect(commit.exitCode).not.toBe(0);
       expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(before);
+    });
+  }, 30_000);
+});
+
+/** 參數解析的邊界直接呼叫命令模組，不必為每個情境再開一次 CLI 子行程。 */
+async function withInProcessEnvironment<T>(
+  prefix: string,
+  run: (context: CliEnvironment) => Promise<T>,
+): Promise<T> {
+  return withCliEnvironment(prefix, async (context) => {
+    const previous = process.env;
+    process.env = { ...context.env };
+    try {
+      return await run(context);
+    } finally {
+      process.env = previous;
+    }
+  });
+}
+
+/** 命令會把 JSON 或用法寫到 stdout；測試期間截下來，才不會污染其他測試的輸出。 */
+async function captureStdout(
+  run: () => number | Promise<number>,
+): Promise<{ exitCode: number; stdout: string }> {
+  const originalWrite = process.stdout.write;
+  let stdout = "";
+  process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+    stdout += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+    return true;
+  }) as typeof process.stdout.write;
+  try {
+    return { exitCode: await run(), stdout };
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+}
+
+describe("hooks 參數解析邊界", () => {
+  test("布林旗標不會吃掉後面的子命令", async () => {
+    await withInProcessEnvironment("cli-hooks-bool-flag", async (context) => {
+      const repo = await createRepo(join(context.root, "repo"));
+      // --json 後面的 status 是子命令，不該被當成 --json 的值。
+      const result = await captureStdout(() =>
+        hooksCommand.run(["--json", "status", "--project", repo]),
+      );
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain('"hookPath"');
+    });
+  }, 30_000);
+
+  test("--project 的值剛好是 -h 時走錯誤處理，不會被當成求助", async () => {
+    await withInProcessEnvironment("cli-hooks-dash-h-value", async () => {
+      const result = await captureStdout(() => hooksCommand.run(["status", "--project", "-h"]));
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).not.toContain("用法：smilework hooks");
+    });
+  }, 30_000);
+
+  test("hooks --help 與 -h 仍會印出用法", async () => {
+    await withInProcessEnvironment("cli-hooks-help", async () => {
+      for (const flag of ["--help", "-h"]) {
+        const result = await captureStdout(() => hooksCommand.run([flag]));
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain("用法：smilework hooks");
+      }
     });
   }, 30_000);
 });

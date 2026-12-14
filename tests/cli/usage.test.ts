@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { command as usageCommand } from "../../src/cli/commands/usage.ts";
 import { projectIdFromCommonDir } from "../../src/shared/hash.ts";
 import { gitLocationFor } from "../../src/project/git.ts";
-import { parseJson, runCli, withCliEnvironment } from "./helpers.ts";
+import { parseJson, runCli, withCliEnvironment, type CliEnvironment } from "./helpers.ts";
 import { createGitRepo } from "../helpers/git.ts";
 
 interface UsagePayload {
@@ -173,6 +174,99 @@ describe("usage 子命令", () => {
         context.root,
       );
       expect(version.exitCode).toBe(1);
+    });
+  }, 30_000);
+});
+
+/** 參數解析的邊界直接呼叫命令模組，不必為每個情境再開一次 CLI 子行程。 */
+async function withInProcessEnvironment<T>(
+  prefix: string,
+  run: (context: CliEnvironment) => Promise<T>,
+): Promise<T> {
+  return withCliEnvironment(prefix, async (context) => {
+    const previous = process.env;
+    process.env = { ...context.env };
+    try {
+      return await run(context);
+    } finally {
+      process.env = previous;
+    }
+  });
+}
+
+/** 命令會把 JSON 或用法寫到 stdout；測試期間截下來，才不會污染其他測試的輸出。 */
+async function captureStdout(
+  run: () => number | Promise<number>,
+): Promise<{ exitCode: number; stdout: string }> {
+  const originalWrite = process.stdout.write;
+  let stdout = "";
+  process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+    stdout += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+    return true;
+  }) as typeof process.stdout.write;
+  try {
+    return { exitCode: await run(), stdout };
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+}
+
+describe("usage 參數解析邊界", () => {
+  test("布林旗標不會吃掉後面的子命令", async () => {
+    await withInProcessEnvironment("cli-usage-bool-flag", async (context) => {
+      // --json 後面的 record 是子命令，不該被當成 --json 的值。
+      const result = await captureStdout(() =>
+        usageCommand.run(["--json", "record", "--action", "skill_read"]),
+      );
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain('"action":"skill_read"');
+
+      const rows = readUsageRows(join(context.home, "smilework.db"));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.action).toBe("skill_read");
+    });
+  }, 30_000);
+
+  test("--query 的值是 -h 或 --help 時仍照常記錄，不會被當成求助", async () => {
+    await withInProcessEnvironment("cli-usage-query-help", async (context) => {
+      // 裸的 -h 不會被 --query 排掉，必須當成值；--help 只能用 = 形式才不是旗標。
+      for (const args of [
+        ["record", "--action", "skill_read", "--query", "-h"],
+        ["record", "--action", "skill_read", "--query=--help"],
+      ]) {
+        const result = await captureStdout(() => usageCommand.run(args));
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).not.toContain("用法：smilework usage");
+      }
+
+      const rows = readUsageRows(join(context.home, "smilework.db"));
+      expect(rows.map((row) => row.query)).toEqual(["-h", "--help"]);
+    });
+  }, 30_000);
+
+  test("--version 超出安全整數範圍時回錯誤且不寫入", async () => {
+    await withInProcessEnvironment("cli-usage-version-overflow", async (context) => {
+      expect(
+        usageCommand.run([
+          "record",
+          "--action",
+          "skill_read",
+          "--version",
+          "99999999999999999999",
+        ]),
+      ).toBe(1);
+      expect(existsSync(join(context.home, "smilework.db"))).toBe(false);
+    });
+  }, 30_000);
+
+  test("usage --help 與 -h 仍會印出用法", async () => {
+    await withInProcessEnvironment("cli-usage-help", async (context) => {
+      for (const flag of ["--help", "-h"]) {
+        const result = await captureStdout(() => usageCommand.run([flag]));
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain("用法：smilework usage");
+      }
+      expect(existsSync(join(context.home, "smilework.db"))).toBe(false);
     });
   }, 30_000);
 });

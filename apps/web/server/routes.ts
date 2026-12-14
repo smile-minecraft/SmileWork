@@ -68,7 +68,14 @@ import {
 import { readTranscriptSession } from "../../../src/transcripts/read.ts";
 import { searchTranscripts } from "../../../src/transcripts/search.ts";
 import { TRANSCRIPT_SOURCES } from "../../../src/transcripts/types.ts";
-import { createWork, getWorkDetail, listWorks, updateWork } from "../../../src/work/crud.ts";
+import {
+  createWork,
+  getWorkDetail,
+  listWorks,
+  type ListWorksInput,
+  type ListWorksResult,
+  updateWork,
+} from "../../../src/work/crud.ts";
 import { completeWork, reviewWork } from "../../../src/work/lifecycle.ts";
 import { buildLiveAgents, projectDisplayName } from "./agents.ts";
 import { errorResponse, failureResponse, jsonResponse } from "./errors.ts";
@@ -208,6 +215,10 @@ const markSignalsSchema = z.object({
   reason: z.string().max(1000).optional(),
   resultRefs: z.array(z.string().trim().min(1).max(500)).max(50).optional(),
 });
+
+/** 訊號列表的 scope：all 是合併視角，project／global 對應實際儲存層。 */
+const SIGNAL_LIST_SCOPES = ["all", ...SIGNAL_SCOPES] as const;
+type SignalListScope = (typeof SIGNAL_LIST_SCOPES)[number];
 
 function resolveRequestActor(req: Request, env: NodeJS.ProcessEnv): Actor {
   const headerName = req.headers.get("x-smilework-actor")?.trim();
@@ -679,6 +690,62 @@ function listProjectsWithStats(db: Database) {
   });
 }
 
+type WorkListItem = ListWorksResult["items"][number];
+
+/** 掃描用的頁面大小；只是為了攤平 listWorks 的 LIMIT，跟 API 回傳的 limit 無關。 */
+const WORK_SCAN_PAGE_SIZE = 200;
+
+function matchesWorkSearch(item: WorkListItem, search: string): boolean {
+  const hay = [
+    item.id,
+    item.title,
+    item.objective ?? "",
+    item.owner,
+    item.labels.join(" "),
+    item.scopePaths.join(" "),
+  ]
+    .join("\n")
+    .toLowerCase();
+  return hay.includes(search);
+}
+
+/**
+ * 先篩選再分頁：一旦先套 listWorks 的 LIMIT，不在前幾頁的符合項目就永遠找不到，
+ * 回傳筆數與 total 都會失真（評分總覽用 search 反查工作所屬專案就是苦主）。
+ */
+function listWorksForApi(
+  db: Database,
+  projectId: string,
+  filters: Omit<ListWorksInput, "limit" | "cursor">,
+  options: { search: string; limit: number; cursor: string | undefined },
+): { items: WorkListItem[]; nextCursor: string | null; total: number } {
+  const matched: WorkListItem[] = [];
+  let cursor = options.cursor;
+
+  for (;;) {
+    const page = listWorks(db, projectId, {
+      ...filters,
+      limit: WORK_SCAN_PAGE_SIZE,
+      cursor,
+    });
+    matched.push(
+      ...page.items.filter(
+        (item) => options.search === "" || matchesWorkSearch(item, options.search),
+      ),
+    );
+    if (page.nextCursor === null) break;
+    cursor = page.nextCursor;
+  }
+
+  const items = matched.slice(0, options.limit);
+  const lastItem = items[items.length - 1];
+  return {
+    items,
+    nextCursor: lastItem !== undefined && matched.length > items.length ? lastItem.id : null,
+    total: matched.length,
+  };
+}
+
 function listKnowledgeForApi(
   db: Database,
   env: NodeJS.ProcessEnv,
@@ -729,41 +796,47 @@ function listKnowledgeForApi(
     .all(...params);
 
   const storeOptions = { storeRoot: smileworkKnowledgeStorePath(env) };
-  const items = [];
-
-  for (const row of rows) {
-    const entry = rowToKnowledgeEntry(row);
-    let contentPreview = "";
+  const previewFor = (entry: ReturnType<typeof rowToKnowledgeEntry>): string => {
     try {
       const version = requireKnowledgeVersion(db, entry.id, entry.currentVersion);
-      contentPreview = readKnowledgeSnapshot(version.snapshotPath, version.sha256, storeOptions);
+      return readKnowledgeSnapshot(version.snapshotPath, version.sha256, storeOptions);
     } catch {
-      contentPreview = "";
+      return "";
     }
+  };
 
-    if (query) {
-      const haystack = [
-        entry.knowledgeId,
-        entry.title,
-        entry.description,
-        entry.type,
-        entry.tags.join(" "),
-        entry.scopePaths.join(" "),
-        contentPreview,
-      ]
-        .join("\n")
-        .toLowerCase();
-      if (!haystack.includes(query)) continue;
-    }
-
-    items.push({
-      ...entry,
-      snippet: contentPreview.slice(0, 220),
-    });
-    if (items.length >= limit) break;
+  // 沒有搜尋條件時不必為每一列讀快照：SQL 已經排好序，裁切後就是分頁結果。
+  if (!query) {
+    return {
+      items: rows.slice(0, limit).map((row) => {
+        const entry = rowToKnowledgeEntry(row);
+        return { ...entry, snippet: previewFor(entry).slice(0, 220) };
+      }),
+      total: rows.length,
+    };
   }
 
-  return { items, total: items.length };
+  // 搜尋要先看過所有符合的項目才算得出真實 total，最後才裁切成 limit。
+  const matched = [];
+  for (const row of rows) {
+    const entry = rowToKnowledgeEntry(row);
+    const contentPreview = previewFor(entry);
+    const haystack = [
+      entry.knowledgeId,
+      entry.title,
+      entry.description,
+      entry.type,
+      entry.tags.join(" "),
+      entry.scopePaths.join(" "),
+      contentPreview,
+    ]
+      .join("\n")
+      .toLowerCase();
+    if (!haystack.includes(query)) continue;
+    matched.push({ ...entry, snippet: contentPreview.slice(0, 220) });
+  }
+
+  return { items: matched.slice(0, limit), total: matched.length };
 }
 
 function readEvidenceOutputSafely(
@@ -1051,41 +1124,18 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
             : undefined;
         const label = url.searchParams.get("label")?.trim() || undefined;
         const parentId = url.searchParams.get("parentId")?.trim() || undefined;
+        const cursor = url.searchParams.get("cursor")?.trim() || undefined;
         const limit = parseIntParam(url.searchParams.get("limit"), 100, 1, 200);
-        const search = url.searchParams.get("search")?.trim().toLowerCase() || "";
+        const search = url.searchParams.get("search")?.trim().toLowerCase() ?? "";
 
-        const result = listWorks(db, projectId, {
-          status: statuses,
-          owner,
-          kind,
-          label,
-          parentId,
-          limit,
-        });
+        const result = listWorksForApi(
+          db,
+          projectId,
+          { status: statuses, owner, kind, label, parentId },
+          { search, limit, cursor },
+        );
 
-        const items = search
-          ? result.items.filter((item) => {
-              const hay = [
-                item.id,
-                item.title,
-                item.objective ?? "",
-                item.owner,
-                item.labels.join(" "),
-                item.scopePaths.join(" "),
-              ]
-                .join("\n")
-                .toLowerCase();
-              return hay.includes(search);
-            })
-          : result.items;
-
-        return jsonResponse({
-          ok: true,
-          data: {
-            items,
-            nextCursor: result.nextCursor,
-          },
-        });
+        return jsonResponse({ ok: true, data: result });
       }
 
       if (method === "POST") {
@@ -1551,8 +1601,27 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
     if (pathname === "/api/signals") {
       const db = deps.db();
       if (method === "GET") {
-        const scope = (url.searchParams.get("scope") ?? "all") as "project" | "global" | "all";
+        const scopeParam = url.searchParams.get("scope")?.trim() || "all";
+        if (!(SIGNAL_LIST_SCOPES as readonly string[]).includes(scopeParam)) {
+          throw new SmileworkError(
+            ERROR_CODES.invalidInput,
+            `scope 只能是 ${SIGNAL_LIST_SCOPES.join("、")}：${scopeParam}`,
+            "請改用合法的 scope 再查詢訊號。",
+          );
+        }
+        const scope = scopeParam as SignalListScope;
         const projectId = url.searchParams.get("projectId")?.trim() || null;
+        // project／all 都要有已登記的專案，否則 listSignals 會丟內部錯誤變成 500。
+        if (scope !== "global") {
+          if (projectId === null) {
+            throw new SmileworkError(
+              ERROR_CODES.invalidInput,
+              `scope=${scope} 時必須指定 projectId。`,
+              "請提供 projectId，或改用 scope=global 查全域訊號。",
+            );
+          }
+          projectContextFor(db, projectId);
+        }
         const statusParam = url.searchParams.get("status")?.trim();
         const status =
           statusParam && (SIGNAL_STATUSES as readonly string[]).includes(statusParam)
@@ -1580,11 +1649,27 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
       if (method === "POST") {
         const body = createSignalSchema.parse(await parseJsonBody(req));
         const actor = resolveRequestActor(req, deps.env);
-        if (body.scope === "project" && body.projectId) {
-          projectContextFor(db, body.projectId);
+        // 專案層一定要帶已登記的專案，全域層一律不帶專案，避免訊號被寫錯層。
+        if (body.scope === "project" && !body.projectId) {
+          throw new SmileworkError(
+            ERROR_CODES.invalidInput,
+            "scope=project 時必須指定 projectId。",
+            "請提供 projectId，或改用 scope=global 記錄全域訊號。",
+          );
+        }
+        if (body.scope === "global" && body.projectId) {
+          throw new SmileworkError(
+            ERROR_CODES.invalidInput,
+            "scope=global 時不能指定 projectId。",
+            "全域訊號不屬於任何專案，請移除 projectId 或改用 scope=project。",
+          );
+        }
+        const projectId = body.scope === "project" ? (body.projectId ?? null) : null;
+        if (projectId !== null) {
+          projectContextFor(db, projectId);
         }
         const result = createSignal(db, {
-          projectId: body.scope === "project" ? (body.projectId ?? null) : null,
+          projectId,
           scope: body.scope,
           kind: body.kind,
           content: body.content,

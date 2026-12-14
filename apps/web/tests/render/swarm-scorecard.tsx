@@ -17,6 +17,7 @@ import {
   TranscriptsWorkspace,
   sessionSourceLabel,
 } from "../../src/components/TranscriptsWorkspace";
+import { toTranscriptRef } from "../../src/lib/format";
 import type {
   LiveAgentsSnapshot,
   ScoreReport,
@@ -637,5 +638,17 @@ describe("Scorecard 跨專案開啟工作", () => {
     });
 
     expect(target).toBeNull();
+  });
+});
+
+describe("toTranscriptRef 前綴", () => {
+  test("前綴取自 run.harness，沒有 harness 才退回 workbee", () => {
+    expect(toTranscriptRef("ses_1", "workbee")).toBe("workbee:ses_1");
+    expect(toTranscriptRef("ses_2", "claude")).toBe("claude:ses_2");
+    expect(toTranscriptRef("ses_3", "  Codex ")).toBe("codex:ses_3");
+    expect(toTranscriptRef("ses_4")).toBe("workbee:ses_4");
+    expect(toTranscriptRef("ses_5", null)).toBe("workbee:ses_5");
+    // 已經帶前綴的 sessionRef 不重複加前綴。
+    expect(toTranscriptRef("claude:ses_6", "workbee")).toBe("claude:ses_6");
   });
 });

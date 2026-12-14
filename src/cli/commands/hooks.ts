@@ -35,6 +35,15 @@ interface ParsedArgs {
   readonly flags: ReadonlySet<string>;
 }
 
+/** 不接值的布林旗標；沒列出又沒帶 = 的 --選項才會吃下後面的值。 */
+const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
+  "force",
+  "json",
+  "prepare-commit-msg",
+  "staged",
+  "quiet",
+]);
+
 function parseArgs(args: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const values = new Map<string, string>();
@@ -50,6 +59,11 @@ function parseArgs(args: readonly string[]): ParsedArgs {
     const separator = body.indexOf("=");
     if (separator >= 0) {
       values.set(body.slice(0, separator), body.slice(separator + 1));
+      continue;
+    }
+    // 布林旗標不能吃掉後面的位置參數，例如 hooks --json status --project <path>。
+    if (BOOLEAN_FLAGS.has(body)) {
+      flags.add(body);
       continue;
     }
     const next = args[index + 1];
@@ -290,11 +304,8 @@ export const command: Command = {
   description: "管理 git pre-commit 的 ID 檢查與 prepare-commit-msg trailer",
   run(args: readonly string[]): number {
     const [first] = args;
-    if (
-      first === undefined ||
-      args.includes("--help") ||
-      args.includes("-h")
-    ) {
+    // 只有第一個參數是 --help／-h 才是求助；--project -h 這類值不能被誤認。
+    if (first === undefined || first === "--help" || first === "-h") {
       process.stdout.write(USAGE);
       return 0;
     }

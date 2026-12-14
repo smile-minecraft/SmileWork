@@ -164,8 +164,8 @@ function TelemetryPanel({
                 <button
                   type="button"
                   className="btn btn-sm"
-                  data-transcript-ref={toTranscriptRef(run.sessionId)}
-                  onClick={() => onOpenTranscript(toTranscriptRef(run.sessionId))}
+                  data-transcript-ref={toTranscriptRef(run.sessionId, run.harness)}
+                  onClick={() => onOpenTranscript(toTranscriptRef(run.sessionId, run.harness))}
                 >
                   檢視對話紀錄
                 </button>

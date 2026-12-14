@@ -70,7 +70,8 @@ export function KnowledgeWorkspace({
   // Create modal
   const [showCreate, setShowCreate] = useState(false);
   const [newId, setNewId] = useState("");
-  const [newLayer, setNewLayer] = useState<KnowledgeLayer>("project");
+  // 沒有專案時 project 層是 disabled 的，預設直接落在全域層才不會卡住。
+  const [newLayer, setNewLayer] = useState<KnowledgeLayer>(projectId ? "project" : "global");
   const [newKind, setNewKind] = useState<KnowledgeKind>("memory");
   const [newType, setNewType] = useState<KnowledgeType>("decision");
   const [newTitle, setNewTitle] = useState("");
@@ -277,7 +278,10 @@ export function KnowledgeWorkspace({
             type="button"
             className="btn btn-primary"
             onClick={() => {
-              if (confirmLeave()) setShowCreate(true);
+              if (!confirmLeave()) return;
+              // 沒有專案時 project 層是 disabled 的，改預設選全域層才不會卡住。
+              setNewLayer(projectId ? "project" : "global");
+              setShowCreate(true);
             }}
           >
             <Plus size={14} /> 新增知識

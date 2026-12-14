@@ -28,6 +28,9 @@ interface ParsedArgs {
   readonly flags: ReadonlySet<string>;
 }
 
+/** 不接值的布林旗標；沒列出又沒帶 = 的 --選項才會吃下後面的值。 */
+const BOOLEAN_OPTIONS: ReadonlySet<string> = new Set(["json"]);
+
 function parseArgs(args: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const values = new Map<string, string>();
@@ -43,6 +46,11 @@ function parseArgs(args: readonly string[]): ParsedArgs {
     const separator = body.indexOf("=");
     if (separator >= 0) {
       values.set(body.slice(0, separator), body.slice(separator + 1));
+      continue;
+    }
+    // 布林旗標不能吃掉後面的位置參數，例如 usage --json record --action skill_read。
+    if (BOOLEAN_OPTIONS.has(body)) {
+      flags.add(body);
       continue;
     }
     const next = args[index + 1];
@@ -76,7 +84,6 @@ const VALUE_OPTIONS = new Set([
   "details",
   "project",
 ]);
-const BOOLEAN_OPTIONS = new Set(["json"]);
 
 /** 未知或缺少值的參數直接報錯，避免打錯字卻默默寫入不完整的事件。 */
 function assertKnownArgs(parsed: ParsedArgs): void {
@@ -93,10 +100,12 @@ function assertKnownArgs(parsed: ParsedArgs): void {
 }
 
 function parsePositiveInteger(value: string, name: string): number {
-  if (!/^\d+$/.test(value) || Number(value) < 1) {
-    throw new Error(`${name} 必須是正整數：${value}`);
+  const parsed = Number(value);
+  // 位數超過安全整數範圍時 Number 會失真，寫進 SQLite 只會變成錯的數字或直接失敗。
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`${name} 必須是安全範圍內的正整數：${value}`);
   }
-  return Number(value);
+  return parsed;
 }
 
 function parseDetails(value: string): Record<string, unknown> {
@@ -218,11 +227,8 @@ export const command: Command = {
   description: "記錄工具與知識用量",
   run(args: readonly string[]): number {
     const [first] = args;
-    if (
-      first === undefined ||
-      args.includes("--help") ||
-      args.includes("-h")
-    ) {
+    // 只有第一個參數是 --help／-h 才是求助；--query "-h" 這類值不能被誤認。
+    if (first === undefined || first === "--help" || first === "-h") {
       process.stdout.write(USAGE);
       return 0;
     }
