@@ -1,3 +1,4 @@
+import type { ToolAnnotations } from "@modelcontextprotocol/server";
 import type { z, ZodObject, ZodRawShape } from "zod";
 import { ERROR_CODES } from "../shared/errors.ts";
 import type { ToolResult } from "../shared/result.ts";
@@ -14,6 +15,8 @@ export interface DefineToolConfig<TShape extends ZodRawShape> {
   description: string;
   domain: ToolDomain;
   inputSchema: ZodObject<TShape>;
+  /** Managed MCP 靠 annotations 分類工具；registry 載入時檢查四個欄位都已標記。 */
+  annotations?: ToolAnnotations;
   /** schema 由 runTool 統一驗證；handler 表示工具自行驗證並回固定外框。 */
   validation?: ToolValidationMode;
   handler: (
@@ -32,6 +35,7 @@ export function defineTool<TShape extends ZodRawShape>(
     description: config.description,
     domain: config.domain,
     inputSchema: config.inputSchema,
+    annotations: config.annotations,
     validation: config.validation ?? "schema",
     handler: (input, context) =>
       config.handler(input as z.infer<ZodObject<TShape>>, context),

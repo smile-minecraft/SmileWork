@@ -162,9 +162,14 @@ const inputSchema = z.object({
 export const tool = defineTool({
   name: "knowledge_read",
   title: "讀取知識",
-  description:
-    "讀取知識全文或指定版本並記錄使用；超過 maxChars 拒絕。",
+  description: "讀取知識全文或指定版本。",
   domain: "knowledge",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema,
   handler(input, context) {
     const parsed = parseKnowledgeInput(inputSchema, input);

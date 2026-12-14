@@ -19,9 +19,14 @@ const inputSchema = z.object({
 export const tool = defineTool({
   name: "work_ready",
   title: "列出可開始的工作",
-  description:
-    "列出依賴完成的 open 工作；excludeConflicting 排除衝突。",
+  description: "列出依賴完成的 open 工作。",
   domain: "work",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema,
   handler: (input, context) => {
     const parsed = parseToolInput(inputSchema, input);

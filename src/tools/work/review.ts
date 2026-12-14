@@ -8,6 +8,12 @@ export const tool = defineTool({
   description:
     "記錄獨立審查的結論、說明與審查者。呼叫者或 reviewer 是 owner 時不能 approve；高風險工作需要非 owner 的核准。",
   domain: "work",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   inputSchema: z.object({
     id: z.string().min(1),
     expectedVersion: z.number().int().min(1),

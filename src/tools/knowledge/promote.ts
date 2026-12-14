@@ -162,6 +162,12 @@ export const tool = defineTool({
   description:
     "把專案層知識升級成全域版本：先確認全域沒有同名項目，建立全域版本與實體檔案，再把原專案項目改成指向全域的退役紀錄。v1 限制：技能附檔不進版本快照，升級時會從實際 artifact 所在的 worktree 複製。",
   domain: "knowledge",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   inputSchema,
   handler(input, context) {
     const parsed = parseKnowledgeInput(inputSchema, input);

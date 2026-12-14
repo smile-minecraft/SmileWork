@@ -127,6 +127,12 @@ export const tool = defineTool({
   description:
     "把指定版本的內容建立成新的目前版本，舊版本全部保留，並同步更新記憶或技能的落地檔。專案技能會優先更新目前 worktree 的檔案，找不到時才定位其他已登記 worktree；無法唯一確定位置時只還原版本並標示 landing 未同步。新版本與來源版本的內容逐位元組相同；可用 expectedVersion 避免覆蓋別人的更新。",
   domain: "knowledge",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   inputSchema,
   handler(input, context) {
     const parsed = parseKnowledgeInput(inputSchema, input);

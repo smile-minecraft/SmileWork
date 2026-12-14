@@ -181,6 +181,12 @@ export const tool = defineTool({
   description:
     "寫入記憶或技能，落地成宿主載入的實體檔案並建立版本。支援 global/project 兩層、scopePaths 適用路徑 glob、技能附檔、expectedVersion 樂觀鎖、來源訊號、理由與 idempotencyKey。更新技能時省略 files 會保留舊附檔；明確傳 files:[] 會清空附檔；傳非空清單則視為完整集合，刪除未列出的附檔。技能附檔不能使用保留名稱 SKILL.md（不分大小寫）。v1 限制：附檔只落地成實體檔案，不進版本快照；版本只保存 content。",
   domain: "knowledge",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   inputSchema,
   handler(input, context) {
     const parsed = parseKnowledgeInput(inputSchema, input);

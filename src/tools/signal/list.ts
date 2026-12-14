@@ -26,6 +26,12 @@ export const tool = defineTool({
   description:
     "依狀態、時間、範圍與種類列出訊號，支援 limit/offset 分頁。scope=project 只看目前專案，global 只看全域，all 兩者都看。",
   domain: "signal",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   validation: "handler",
   inputSchema,
   handler(input, context) {

@@ -138,9 +138,14 @@ function readCurrentContent(
 export const tool = defineTool({
   name: "knowledge_search",
   title: "搜尋知識",
-  description:
-    "子字串搜尋知識，只回片段；kind、scope、status、limit 可調。",
+  description: "子字串搜尋知識，只回片段。",
   domain: "knowledge",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema,
   handler(input, context) {
     const parsed = parseKnowledgeInput(inputSchema, input);

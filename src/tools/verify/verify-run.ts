@@ -35,6 +35,12 @@ export const tool = defineTool({
     "失敗時回傳決定性 errorSignature；同一工作連續 3 次相同錯誤且改過程式碼，或達到 maxVerifyAttempts 時會熔斷並把 in_progress 工作轉成 blocked（data.loopBreaker）。",
   ].join("\n"),
   domain: "verify",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   inputSchema,
   handler: async (input, context) => {
     try {

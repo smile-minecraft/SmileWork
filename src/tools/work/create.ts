@@ -28,6 +28,12 @@ export const tool = defineTool({
   title: "建立工作",
   description: "建立工作；同 idempotencyKey 只建一筆。",
   domain: "work",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   inputSchema,
   handler: (input, context) => {
     const parsed = parseToolInput(inputSchema, input);

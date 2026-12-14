@@ -17,9 +17,14 @@ const inputSchema = z.object({
 export const tool = defineTool({
   name: "work_list",
   title: "列出工作",
-  description:
-    "篩選工作並游標分頁；預設只回未結案。",
+  description: "篩選工作；預設只回未結案。",
   domain: "work",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema,
   handler: (input, context) => {
     const parsed = parseToolInput(inputSchema, input);

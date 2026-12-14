@@ -33,9 +33,14 @@ function summarize(report: StatusReport): string {
 export const tool = defineTool({
   name: "status",
   title: "查詢健康狀態",
-  description:
-    "唯讀回報版本、資料庫、專案與子系統；缺漏只列警告。",
+  description: "唯讀回報版本、資料庫、專案與子系統。",
   domain: "status",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema: z.object({}),
   handler: (_input, context) => {
     const report = inspectStatus({

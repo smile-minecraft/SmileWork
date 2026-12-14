@@ -34,6 +34,12 @@ export const tool = defineTool({
   description:
     "搜尋 Claude Code、Codex、OpenCode、Pi 與 WorkBee 的對話紀錄。第一次呼叫會在背景建立索引，命中內容已遮蔽疑似機密。",
   domain: "transcript",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema: transcriptSearchSchema,
   handler: createTranscriptSearchHandler(),
 });

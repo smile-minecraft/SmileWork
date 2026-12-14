@@ -11,10 +11,9 @@ import {
   type LoadConfigOptions,
   type SmileworkConfig,
 } from "./profiles.ts";
-import { TOOL_DEFINITIONS } from "./registry.ts";
+import { TOOL_DEFINITIONS, toolRegistrationConfig } from "./registry.ts";
 import { runTool } from "./result.ts";
 import { installStdioStdoutGuard } from "./stdio-guard.ts";
-import { passThroughInputSchema } from "./validation.ts";
 
 export const SERVER_INFO = {
   name: SERVER_NAME,
@@ -38,16 +37,13 @@ function registerProfileTools(
   contextOptions: CreateToolContextOptions,
 ): void {
   const enabled = new Set(config.tools);
+  const compactInputSchema = config.profile === "worker";
   for (const tool of TOOL_DEFINITIONS) {
     if (!enabled.has(tool.name)) continue;
     const presentation = toolPresentation(config.profile, tool);
     server.registerTool(
       tool.name,
-      {
-        title: presentation.title,
-        description: presentation.description,
-        inputSchema: passThroughInputSchema(tool.inputSchema),
-      },
+      toolRegistrationConfig(tool, presentation, { compactInputSchema }),
       async (input: unknown) =>
         runTool(tool, (input ?? {}) as Record<string, unknown>, contextOptions),
     );

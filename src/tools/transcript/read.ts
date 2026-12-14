@@ -31,6 +31,12 @@ export const tool = defineTool({
   description:
     "讀取指定對話的回合內容；一次最多 50 個回合、50000 個字元。關閉的來源與排除的專案會被拒絕。",
   domain: "transcript",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema: transcriptReadSchema,
   handler: createTranscriptReadHandler(),
 });
