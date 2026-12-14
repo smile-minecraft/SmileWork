@@ -15,9 +15,26 @@ import {
   WORK_PRIORITIES,
   WORK_STATUSES,
   type Actor,
+  type KnowledgeEntry,
+  type KnowledgeKind,
+  type KnowledgeLayer,
   type ProjectContext,
   type WorkStatus,
 } from "../../../src/domain/index.ts";
+import { withImmediateTransaction } from "../../../src/db/transaction.ts";
+import {
+  discardMaterialized,
+  findProjectSkillLocations,
+  invalidKnowledgeInput,
+  materializeKnowledge,
+  requireProjectSkillLocation,
+  resolveUserHome,
+  retireKnowledgeArtifact,
+  runKnowledgeWriteChecks,
+  throwIfChecksFailed,
+  type MaterializeResult,
+} from "../../../src/knowledge/materialize/index.ts";
+import { syncKnowledgeLanding } from "../../../src/knowledge/materialize/sync.ts";
 import {
   createKnowledgeEntry,
   getKnowledgeEntry,
@@ -829,6 +846,102 @@ function readEvidenceOutputSafely(
   };
 }
 
+// ── Studio 知識落地 ──────────────────────────────────────────────────
+// Studio 的知識 CRUD 與 knowledge_write / knowledge_retire / knowledge_revert 共用同一條流程：
+// 先跑內容檢查，再於單一交易內寫 DB 與宿主檔案。少了落地這一步，Studio 建立的技能不會產出
+// SKILL.md，MCP 端的知識工具就全部失敗。
+
+interface KnowledgeLandingTargets {
+  readonly smileworkHome: string;
+  readonly home: string;
+}
+
+/** 落地路徑一律由 server 的 env 推導，不讀全域 process.env。 */
+function knowledgeLandingTargets(env: NodeJS.ProcessEnv): KnowledgeLandingTargets {
+  const home = smileworkHome(env);
+  return { smileworkHome: home, home: resolveUserHome(home) };
+}
+
+function memoryMetadataForLanding(entry: KnowledgeEntry) {
+  return {
+    title: entry.title,
+    description: entry.description,
+    type: entry.type,
+    pinned: entry.pinned,
+    source: entry.source,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+    verifiedAt: entry.updatedAt,
+  };
+}
+
+/** 與 knowledge_write 相同的內容檢查；錯誤碼由 errors.ts 轉成對應的 HTTP 狀態。 */
+function assertKnowledgeWriteChecks(
+  db: Database,
+  input: {
+    readonly kind: KnowledgeKind;
+    readonly layer: KnowledgeLayer;
+    readonly projectId: string | null;
+    readonly knowledgeId: string;
+    readonly title: string;
+    readonly description: string;
+    readonly tags: readonly string[];
+    readonly reason: string | undefined;
+    readonly content: string;
+  },
+): void {
+  throwIfChecksFailed(
+    runKnowledgeWriteChecks(
+      {
+        kind: input.kind,
+        layer: input.layer,
+        projectId: input.projectId,
+        knowledgeId: input.knowledgeId,
+        title: input.title,
+        description: input.description,
+        source: "manual",
+        tags: input.tags,
+        reason: input.reason,
+        sourceSignalIds: [],
+        content: input.content,
+        files: [],
+      },
+      db,
+    ),
+  );
+}
+
+/**
+ * 專案層知識的落地根目錄：Studio 沒有工作目錄，以已登記專案的主 checkout 為準；
+ * 找不到專案時回 null，由落地流程自己 fail closed。
+ */
+function knowledgeProjectPath(db: Database, projectId: string | null): string | null {
+  if (!projectId) return null;
+  return getProject(db, projectId)?.rootPath ?? null;
+}
+
+/**
+ * 專案技能的實體檔案可能只落在其他 worktree，以 requireProjectSkillLocation 的判斷為準。
+ * allowMissing 讓舊資料（DB 有項目、宿主沒有檔案）在這次寫入時直接把檔案補回來。
+ */
+function skillProjectPath(
+  db: Database,
+  entry: Pick<KnowledgeEntry, "kind" | "layer" | "knowledgeId" | "projectId">,
+  projectPath: string | null,
+): string | null {
+  if (entry.layer !== "project" || entry.kind !== "skill" || entry.projectId === null) {
+    return projectPath;
+  }
+  const location = requireProjectSkillLocation(
+    db,
+    entry.projectId,
+    entry.knowledgeId,
+    projectPath ?? undefined,
+    { allowMissing: true },
+  );
+  return location?.worktreePath ?? projectPath;
+}
+
 export async function handleApiRequest(req: Request, deps: ApiDependencies): Promise<Response> {
   const url = new URL(req.url);
   const pathname = url.pathname;
@@ -1093,31 +1206,114 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
       if (method === "POST") {
         const body = createKnowledgeSchema.parse(await parseJsonBody(req));
         const actor = resolveRequestActor(req, deps.env);
-        if (body.layer === "project" && body.projectId) {
-          projectContextFor(db, body.projectId);
+        if (body.layer === "project" && !body.projectId) {
+          throw new SmileworkError(
+            ERROR_CODES.invalidInput,
+            "project 層的知識項目必須指定 projectId。",
+            "提供已登記的專案 ID，或改用 global 層。",
+            { field: "projectId" },
+          );
         }
-        const entry = createKnowledgeEntry(
-          db,
-          {
-            knowledgeId: body.knowledgeId,
-            layer: body.layer,
-            projectId: body.layer === "project" ? (body.projectId ?? null) : null,
-            kind: body.kind,
-            type: body.type,
-            title: body.title,
-            description: body.description,
-            pinned: body.pinned,
-            tags: body.tags,
-            scopePaths: body.scopePaths,
-            content: body.content,
-            actor: actor.name,
-            actorModel: actor.model,
-            reason: body.reason ?? "從 SmileWork Studio 建立",
-          },
-          storeOptions,
-        );
-        deps.realtime.notifyMutation(["knowledge"], entry.projectId);
-        return jsonResponse({ ok: true, summary: "知識已建立。", data: { entry } }, 201);
+        if (body.layer === "global" && body.projectId) {
+          throw new SmileworkError(
+            ERROR_CODES.invalidInput,
+            "global 層的知識項目不能指定 projectId。",
+            "移除 projectId，或把 layer 改成 project。",
+            { field: "projectId" },
+          );
+        }
+
+        const projectId = body.layer === "project" ? (body.projectId ?? null) : null;
+        const project = projectId === null ? null : projectContextFor(db, projectId);
+        const projectPath = project?.worktreePath ?? null;
+        const reason = body.reason ?? "從 SmileWork Studio 建立";
+        const targets = knowledgeLandingTargets(deps.env);
+
+        assertKnowledgeWriteChecks(db, {
+          kind: body.kind,
+          layer: body.layer,
+          projectId,
+          knowledgeId: body.knowledgeId,
+          title: body.title,
+          description: body.description,
+          tags: body.tags,
+          reason,
+          content: body.content,
+        });
+
+        // 交易 rollback 只還原 DB；落地檔要自己記下來，出錯時用 discardMaterialized 收乾淨。
+        const materializedRef: { current: MaterializeResult | null } = { current: null };
+        try {
+          const entry = withImmediateTransaction(db, () => {
+            const created = createKnowledgeEntry(
+              db,
+              {
+                knowledgeId: body.knowledgeId,
+                layer: body.layer,
+                projectId,
+                kind: body.kind,
+                type: body.type,
+                title: body.title,
+                description: body.description,
+                pinned: body.pinned,
+                tags: body.tags,
+                scopePaths: body.scopePaths,
+                content: body.content,
+                actor: actor.name,
+                actorModel: actor.model,
+                reason,
+              },
+              storeOptions,
+            );
+
+            // 專案技能不能在其他 worktree 再落地第二份，判斷與 knowledge_write 一致。
+            if (created.layer === "project" && created.kind === "skill" && projectId !== null) {
+              const existingLocations = findProjectSkillLocations(
+                db,
+                projectId,
+                created.knowledgeId,
+                projectPath ?? undefined,
+              );
+              if (existingLocations.length > 0) {
+                throw invalidKnowledgeInput(
+                  `專案技能 ${created.knowledgeId} 已經存在於其他 worktree，不能再建立第二份。`,
+                  "先確認哪個 worktree 的既有技能是正確來源；移除重複資料夾，或改用更新既有項目的方式。",
+                  {
+                    field: "files",
+                    path: existingLocations[0]?.artifactPath,
+                    knowledgeId: created.knowledgeId,
+                    projectId,
+                    worktrees: existingLocations.map((location) => location.worktreePath),
+                  },
+                );
+              }
+            }
+
+            materializedRef.current = materializeKnowledge({
+              kind: created.kind,
+              layer: created.layer,
+              projectId: created.projectId,
+              knowledgeId: created.knowledgeId,
+              content: body.content,
+              files: [],
+              home: targets.home,
+              smileworkHome: targets.smileworkHome,
+              projectPath,
+              ...(created.kind === "memory"
+                ? { memory: memoryMetadataForLanding(created) }
+                : {}),
+              mode: "create",
+              preflightTargets: true,
+            });
+            return created;
+          });
+
+          deps.realtime.notifyMutation(["knowledge"], entry.projectId);
+          return jsonResponse({ ok: true, summary: "知識已建立。", data: { entry } }, 201);
+        } catch (error) {
+          if (materializedRef.current) discardMaterialized(materializedRef.current);
+          throw error;
+        }
       }
     }
 
@@ -1142,14 +1338,57 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
       const entryId = parseEntryId(knowledgeStatusMatch[1]!);
       const body = setKnowledgeStatusSchema.parse(await parseJsonBody(req));
       const actor = resolveRequestActor(req, deps.env);
-      const entry = setKnowledgeEntryStatus(deps.db(), entryId, {
-        status: body.status,
-        expectedVersion: body.expectedVersion,
-        actor: actor.name,
-        actorModel: actor.model,
-      });
-      deps.realtime.notifyMutation(["knowledge"], entry.projectId);
-      return jsonResponse({ ok: true, summary: "知識狀態已更新。", data: { entry } });
+      const db = deps.db();
+      const storeOptions = { storeRoot: smileworkKnowledgeStorePath(deps.env) };
+      const targets = knowledgeLandingTargets(deps.env);
+
+      const materializedRef: { current: MaterializeResult | null } = { current: null };
+      try {
+        const entry = withImmediateTransaction(db, () => {
+          const updated = setKnowledgeEntryStatus(db, entryId, {
+            status: body.status,
+            expectedVersion: body.expectedVersion,
+            actor: actor.name,
+            actorModel: actor.model,
+          });
+
+          // 退役要把實體檔案移到封存區，重新啟用則要把檔案補回來，兩者都與 MCP 知識工具一致。
+          if (updated.kind === "memory" || updated.kind === "skill") {
+            const projectPath = skillProjectPath(
+              db,
+              updated,
+              knowledgeProjectPath(db, updated.projectId),
+            );
+            if (updated.status === "retired") {
+              retireKnowledgeArtifact({
+                entry: updated,
+                home: targets.home,
+                smileworkHome: targets.smileworkHome,
+                projectPath,
+              });
+            } else {
+              const restored = readKnowledgeEntry(db, entryId, {
+                ...storeOptions,
+                recordUsage: false,
+              });
+              materializedRef.current = syncKnowledgeLanding({
+                entry: updated,
+                content: restored.content,
+                home: targets.home,
+                smileworkHome: targets.smileworkHome,
+                projectPath,
+              });
+            }
+          }
+          return updated;
+        });
+
+        deps.realtime.notifyMutation(["knowledge"], entry.projectId);
+        return jsonResponse({ ok: true, summary: "知識狀態已更新。", data: { entry } });
+      } catch (error) {
+        if (materializedRef.current) discardMaterialized(materializedRef.current);
+        throw error;
+      }
     }
 
     // /api/knowledge/:entryId/revert
@@ -1158,21 +1397,57 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
       const entryId = parseEntryId(knowledgeRevertMatch[1]!);
       const body = revertKnowledgeSchema.parse(await parseJsonBody(req));
       const actor = resolveRequestActor(req, deps.env);
+      const db = deps.db();
       const storeOptions = { storeRoot: smileworkKnowledgeStorePath(deps.env) };
-      const result = restoreKnowledgeVersion(
-        deps.db(),
-        {
-          entryId,
-          version: body.version,
-          expectedVersion: body.expectedVersion,
-          actor: actor.name,
-          actorModel: actor.model,
-          reason: body.reason,
-        },
-        storeOptions,
-      );
-      deps.realtime.notifyMutation(["knowledge"], result.entry.projectId);
-      return jsonResponse({ ok: true, summary: `已還原至版本 v${body.version}。`, data: result });
+      const targets = knowledgeLandingTargets(deps.env);
+
+      const materializedRef: { current: MaterializeResult | null } = { current: null };
+      try {
+        const result = withImmediateTransaction(db, () => {
+          const restored = restoreKnowledgeVersion(
+            db,
+            {
+              entryId,
+              version: body.version,
+              expectedVersion: body.expectedVersion,
+              actor: actor.name,
+              actorModel: actor.model,
+              reason: body.reason,
+            },
+            storeOptions,
+          );
+
+          // 還原只建立新版本；落地檔必須一起覆寫，否則宿主仍載入還原前的技能內容。
+          // 退役項目沒有落地檔，不重新建立。
+          if (
+            restored.entry.status === "active" &&
+            (restored.entry.kind === "memory" || restored.entry.kind === "skill")
+          ) {
+            const current = readKnowledgeEntry(db, entryId, {
+              ...storeOptions,
+              recordUsage: false,
+            });
+            materializedRef.current = syncKnowledgeLanding({
+              entry: restored.entry,
+              content: current.content,
+              home: targets.home,
+              smileworkHome: targets.smileworkHome,
+              projectPath: skillProjectPath(
+                db,
+                restored.entry,
+                knowledgeProjectPath(db, restored.entry.projectId),
+              ),
+            });
+          }
+          return restored;
+        });
+
+        deps.realtime.notifyMutation(["knowledge"], result.entry.projectId);
+        return jsonResponse({ ok: true, summary: `已還原至版本 v${body.version}。`, data: result });
+      } catch (error) {
+        if (materializedRef.current) discardMaterialized(materializedRef.current);
+        throw error;
+      }
     }
 
     // /api/knowledge/:entryId
@@ -1205,25 +1480,70 @@ export async function handleApiRequest(req: Request, deps: ApiDependencies): Pro
       if (method === "PATCH") {
         const body = updateKnowledgeSchema.parse(await parseJsonBody(req));
         const actor = resolveRequestActor(req, deps.env);
-        const entry = updateKnowledgeEntry(
-          db,
-          entryId,
-          {
-            content: body.content,
-            title: body.title,
-            description: body.description,
-            pinned: body.pinned,
-            tags: body.tags,
-            scopePaths: body.scopePaths,
-            expectedVersion: body.expectedVersion,
-            reason: body.reason ?? "從 SmileWork Studio 更新",
-            actor: actor.name,
-            actorModel: actor.model,
-          },
-          storeOptions,
-        );
-        deps.realtime.notifyMutation(["knowledge"], entry.projectId);
-        return jsonResponse({ ok: true, summary: "知識已更新。", data: { entry } });
+        const current = getKnowledgeEntry(db, entryId);
+        if (!current) {
+          throw new SmileworkError(
+            ERROR_CODES.notFound,
+            `找不到知識項目：${entryId}`,
+            "請重新整理知識清單。",
+          );
+        }
+        const reason = body.reason ?? "從 SmileWork Studio 更新";
+        const targets = knowledgeLandingTargets(deps.env);
+
+        assertKnowledgeWriteChecks(db, {
+          kind: current.kind,
+          layer: current.layer,
+          projectId: current.projectId,
+          knowledgeId: current.knowledgeId,
+          title: body.title ?? current.title,
+          description: body.description ?? current.description,
+          tags: body.tags ?? current.tags,
+          reason,
+          content: body.content,
+        });
+
+        const materializedRef: { current: MaterializeResult | null } = { current: null };
+        try {
+          const entry = withImmediateTransaction(db, () => {
+            const updated = updateKnowledgeEntry(
+              db,
+              entryId,
+              {
+                content: body.content,
+                title: body.title,
+                description: body.description,
+                pinned: body.pinned,
+                tags: body.tags,
+                scopePaths: body.scopePaths,
+                expectedVersion: body.expectedVersion,
+                reason,
+                actor: actor.name,
+                actorModel: actor.model,
+              },
+              storeOptions,
+            );
+
+            materializedRef.current = syncKnowledgeLanding({
+              entry: updated,
+              content: body.content,
+              home: targets.home,
+              smileworkHome: targets.smileworkHome,
+              projectPath: skillProjectPath(
+                db,
+                updated,
+                knowledgeProjectPath(db, updated.projectId),
+              ),
+            });
+            return updated;
+          });
+
+          deps.realtime.notifyMutation(["knowledge"], entry.projectId);
+          return jsonResponse({ ok: true, summary: "知識已更新。", data: { entry } });
+        } catch (error) {
+          if (materializedRef.current) discardMaterialized(materializedRef.current);
+          throw error;
+        }
       }
     }
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { defineTool } from "../../mcp/define-tool.ts";
+import type { ToolContext } from "../../mcp/types.ts";
 import { fail, failureFromError, ok } from "../../shared/result.ts";
 import {
   captureGitWorkspaceState,
@@ -9,6 +10,21 @@ import {
   writeVerificationEvidence,
 } from "../../verify/index.ts";
 import { resolveWorkRoot } from "../../work/lifecycle.ts";
+
+/**
+ * createMcpServer({ env, cwd }) 的隔離環境會放在 ToolContext 上。ToolContext 型別補上 env 之後
+ * 這裡會直接生效；在那之前退回目前行程的 process.env。
+ */
+interface ContextEnvironment {
+  readonly actorHint: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+/** 子程序環境以 context 的隔離 env 為準；context 沒帶到的鍵（PATH、HOME 等啟動必要變數）才退回宿主環境。 */
+function verificationEnv(context: ToolContext): NodeJS.ProcessEnv {
+  const isolated = (context as ContextEnvironment).env;
+  return isolated === undefined ? process.env : { ...process.env, ...isolated };
+}
 
 const inputSchema = z.object({
   workId: z.string().min(1).optional().describe("與 workItemId 擇一。"),
@@ -83,7 +99,7 @@ export const tool = defineTool({
         args: input.args,
         cwd: input.cwd,
         timeoutMs: input.timeoutMs,
-        env: process.env,
+        env: verificationEnv(context),
       });
       const evidence = writeVerificationEvidence({
         db,
