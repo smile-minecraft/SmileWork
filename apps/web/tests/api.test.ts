@@ -520,10 +520,10 @@ describe("SmileWork Web UI REST API", () => {
       "scopeHygiene",
       "planCostEfficiency",
     ]);
-    // 1 個已結案子工作、0 個未 passing、0 個範圍例外，四個維度都滿分。
+    // 1 個已結案子工作、0 個未 passing、0 個範圍例外；沒有關聯遙測時 Plan Cost 為 null。
     expect(claudeSlice.score).toBe(100);
     expect(claudeSlice.metrics.completedWorkCount).toBe(1);
-    expect(claudeSlice.metrics.planCostRaw).toBe(0);
+    expect(claudeSlice.metrics.planCostRaw).toBeNull();
 
     const agySlice = json.data.slices.find((slice) => slice.labels.createdBy === "agy-2")!;
     expect(agySlice.sampleSize).toBe(2);
@@ -531,7 +531,7 @@ describe("SmileWork Web UI REST API", () => {
     expect(agySlice.metrics.planCostRaw).toBeNull();
     expect(agySlice.score).toBe(52.9);
 
-    expect(json.data.planCostMedian).toBe(0);
+    expect(json.data.planCostMedian).toBeNull();
   });
 
   test("GET /api/scores 支援 comparePrefix 兩種寫法並拒絕非法參數", async () => {
