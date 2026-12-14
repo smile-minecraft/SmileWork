@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -38,6 +39,93 @@ function prepareWorkbeeDataDir(root: string): string {
   mkdirSync(join(dataDir, "transcripts"), { recursive: true });
   cpSync(fixturePath("workbee"), join(dataDir, "transcripts"), { recursive: true });
   return dataDir;
+}
+
+/** 寫一份只有必要欄位的真實格式逐字稿；沒帶 worktree 標頭，專案只能靠遙測回推。 */
+function writeWorkbeeTranscript(
+  root: string,
+  sessionId: string,
+  records: readonly Record<string, unknown>[],
+): string {
+  const directory = join(root, "workbee-data", "transcripts");
+  mkdirSync(directory, { recursive: true });
+  const file = join(directory, `${sessionId}.jsonl`);
+  writeFileSync(file, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`, "utf8");
+  return file;
+}
+
+interface MainDatabaseFixture {
+  readonly projects?: readonly { projectId: string; rootPath: string }[];
+  readonly worktrees?: readonly { projectId: string; path: string }[];
+  readonly telemetry?: readonly {
+    runId: string;
+    sessionId: string;
+    projectId: string | null;
+    projectRoot: string | null;
+    worktreePath: string | null;
+    endedAt: string;
+  }[];
+}
+
+/** 建立主資料庫（smilework.db）裡逐字稿歸屬會用到的三張表。 */
+function createMainDatabase(path: string, fixture: MainDatabaseFixture): void {
+  const db = new Database(path, { create: true });
+  try {
+    db.exec(`
+      CREATE TABLE projects (
+        project_id TEXT PRIMARY KEY,
+        root_path TEXT NOT NULL
+      );
+      CREATE TABLE project_worktrees (
+        project_id TEXT NOT NULL,
+        worktree_path TEXT NOT NULL
+      );
+      CREATE TABLE run_telemetry (
+        run_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        project_id TEXT,
+        project_root TEXT,
+        worktree_path TEXT,
+        ended_at TEXT NOT NULL
+      );
+    `);
+    const project = db.query("INSERT INTO projects (project_id, root_path) VALUES (?, ?)");
+    for (const row of fixture.projects ?? []) project.run(row.projectId, row.rootPath);
+    const worktree = db.query(
+      "INSERT INTO project_worktrees (project_id, worktree_path) VALUES (?, ?)",
+    );
+    for (const row of fixture.worktrees ?? []) worktree.run(row.projectId, row.path);
+    const telemetry = db.query(
+      `INSERT INTO run_telemetry
+         (run_id, session_id, project_id, project_root, worktree_path, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    for (const row of fixture.telemetry ?? []) {
+      telemetry.run(
+        row.runId,
+        row.sessionId,
+        row.projectId,
+        row.projectRoot,
+        row.worktreePath,
+        row.endedAt,
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
+/** 把 WorkBee 索引退化成放寬契約前的樣子：state 沒有 contract、offset 已在檔尾、entries 被丟光。 */
+function downgradeWorkbeeIndex(dbPath: string): void {
+  const db = new Database(dbPath);
+  try {
+    db.query("DELETE FROM entries WHERE source = 'workbee'").run();
+    db.query(
+      "UPDATE source_files SET state_json = json_remove(state_json, '$.contract') WHERE source = 'workbee'",
+    ).run();
+  } finally {
+    db.close();
+  }
 }
 
 function hashWorkbeeFixtures(root: string): Record<string, string> {
@@ -615,6 +703,198 @@ describe("WorkBee 來源", () => {
       );
       expect(afterMtimes).toEqual(beforeMtimes);
       expect(countTableRows(context.dbPath, "entries", "workbee")).toBe(6);
+    });
+  });
+
+  test("沒有 worktree 標頭時，用 run_telemetry 的 session_id 回推專案根目錄", async () => {
+    await withTranscriptEnv("workbee-telemetry-project", async (context) => {
+      writeWorkbeeTranscript(context.root, "wb-telemetry-1", [
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:00:00.000Z",
+          sessionId: "wb-telemetry-1",
+          runId: "wb_run_t1",
+          step: 1,
+          role: "user",
+          content: "把重試次數調成三次",
+        },
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:00:05.000Z",
+          sessionId: "wb-telemetry-1",
+          runId: "wb_run_t1",
+          step: 2,
+          role: "assistant",
+          content: "已調整重試次數並補上測試",
+        },
+      ]);
+      createMainDatabase(join(context.home, "smilework.db"), {
+        projects: [{ projectId: "proj-alpha", rootPath: "/work/alpha" }],
+        worktrees: [{ projectId: "proj-alpha", path: "/work/alpha-worktrees/t7" }],
+        telemetry: [
+          {
+            runId: "wb_run_t1",
+            sessionId: "wb-telemetry-1",
+            projectId: "proj-alpha",
+            projectRoot: "/work/alpha-worktrees/t7",
+            worktreePath: "/work/alpha-worktrees/t7",
+            endedAt: "2026-11-06T09:06:00.000Z",
+          },
+        ],
+      });
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: join(context.root, "workbee-data"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+
+      const entries = readIndexEntries(context.dbPath, "workbee:wb-telemetry-1");
+      expect(entries).toHaveLength(2);
+      // run_telemetry 指向的是 linked worktree，索引要歸屬回主專案根目錄。
+      expect(entries.every((entry) => entry.project_path === "/work/alpha")).toBe(true);
+    });
+  });
+
+  test("run_telemetry 只有 project_root 時，透過 project_worktrees 歸屬回專案根目錄", async () => {
+    await withTranscriptEnv("workbee-telemetry-root", async (context) => {
+      writeWorkbeeTranscript(context.root, "wb-telemetry-2", [
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:10:00.000Z",
+          sessionId: "wb-telemetry-2",
+          runId: "wb_run_t2",
+          step: 1,
+          role: "user",
+          content: "檢查 hook 有沒有被跳過",
+        },
+      ]);
+      writeWorkbeeTranscript(context.root, "wb-telemetry-3", [
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:20:00.000Z",
+          sessionId: "wb-telemetry-3",
+          runId: "wb_run_t3",
+          step: 1,
+          role: "user",
+          content: "沒有註冊在專案表裡的 repo",
+        },
+      ]);
+      createMainDatabase(join(context.home, "smilework.db"), {
+        projects: [{ projectId: "proj-alpha", rootPath: "/work/alpha" }],
+        worktrees: [{ projectId: "proj-alpha", path: "/work/alpha-worktrees/t8" }],
+        telemetry: [
+          {
+            runId: "wb_run_t2",
+            sessionId: "wb-telemetry-2",
+            projectId: null,
+            projectRoot: "/work/alpha-worktrees/t8",
+            worktreePath: null,
+            endedAt: "2026-11-06T09:11:00.000Z",
+          },
+          {
+            runId: "wb_run_t3",
+            sessionId: "wb-telemetry-3",
+            projectId: null,
+            projectRoot: "/work/unregistered",
+            worktreePath: null,
+            endedAt: "2026-11-06T09:21:00.000Z",
+          },
+        ],
+      });
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: join(context.root, "workbee-data"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+
+      const registered = readIndexEntries(context.dbPath, "workbee:wb-telemetry-2");
+      expect(registered).toHaveLength(1);
+      expect(registered.every((entry) => entry.project_path === "/work/alpha")).toBe(true);
+
+      const unregistered = readIndexEntries(context.dbPath, "workbee:wb-telemetry-3");
+      expect(unregistered).toHaveLength(1);
+      expect(unregistered.every((entry) => entry.project_path === "/work/unregistered")).toBe(true);
+    });
+  });
+
+  test("舊版索引的 state 沒有 contract 欄位時會整份重讀，補回被丟棄的訊息", async () => {
+    await withTranscriptEnv("workbee-replay", async (context) => {
+      writeWorkbeeTranscript(context.root, "wb-replay-1", [
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:40:00.000Z",
+          sessionId: "wb-replay-1",
+          runId: "wb_run_r1",
+          step: 1,
+          role: "user",
+          content: "worktree: /work/beta\n\n舊索引漏掉的訊息",
+        },
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:40:05.000Z",
+          sessionId: "wb-replay-1",
+          runId: "wb_run_r1",
+          step: 2,
+          role: "assistant",
+          content: "回覆內容也要一起補回來",
+        },
+      ]);
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: join(context.root, "workbee-data"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(readIndexEntries(context.dbPath, "workbee:wb-replay-1")).toHaveLength(2);
+
+      downgradeWorkbeeIndex(context.dbPath);
+      expect(readIndexEntries(context.dbPath, "workbee:wb-replay-1")).toHaveLength(0);
+
+      // 檔案沒有變動，但 state 是舊契約寫的，必須整份重讀。
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+      const entries = readIndexEntries(context.dbPath, "workbee:wb-replay-1");
+      expect(entries).toHaveLength(2);
+      expect(entries.every((entry) => entry.project_path === "/work/beta")).toBe(true);
+
+      // 契約版本寫回 state 之後，再跑一次就不該重讀。
+      const again = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(again.files.filter((file) => file.reset || file.parsedLines > 0)).toEqual([]);
+    });
+  });
+
+  test("worktree 標頭是 linked worktree 時，歸屬回主專案根目錄", async () => {
+    await withTranscriptEnv("workbee-worktree-root", async (context) => {
+      writeWorkbeeTranscript(context.root, "wb-worktree-1", [
+        {
+          schemaVersion: 1,
+          ts: "2026-11-06T09:30:00.000Z",
+          sessionId: "wb-worktree-1",
+          runId: "wb_run_t4",
+          step: 1,
+          role: "user",
+          content: "worktree: /work/alpha-worktrees/t9\n\n請把快取鍵補上 tenant",
+        },
+      ]);
+      createMainDatabase(join(context.home, "smilework.db"), {
+        projects: [{ projectId: "proj-alpha", rootPath: "/work/alpha" }],
+        worktrees: [{ projectId: "proj-alpha", path: "/work/alpha-worktrees/t9" }],
+      });
+      const env = {
+        ...context.env,
+        SMILEWORK_WORKBEE_DATA_DIR: join(context.root, "workbee-data"),
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,opencode,pi",
+      };
+      const report = buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(report.errors).toEqual([]);
+
+      const entries = readIndexEntries(context.dbPath, "workbee:wb-worktree-1");
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.project_path).toBe("/work/alpha");
     });
   });
 });
