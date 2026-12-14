@@ -11,7 +11,7 @@ English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [l
 
 SmileWork connects over stdio to AI coding hosts such as Claude Code, OpenCode, Codex, Pi, and WorkBee so that work items, server-issued test evidence, versioned knowledge, run telemetry, and multi-host transcript indexes for the same project live in a single SQLite database (`~/.smilework/`). The server makes zero LLM calls and zero network requests.
 
-The current version is 0.5.0. Install it globally with `bun add -g smilework` and run `smilework`, or run it directly from source.
+The current version is 0.6.0. Install it globally with `bun add -g smilework` and run `smilework`, or run it directly from source.
 
 ## What it provides
 

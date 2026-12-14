@@ -1,5 +1,33 @@
 # 變更紀錄
 
+## 0.6.0 - 2026-12-15
+
+這個版本全面對齊 WorkBee v0.4.0+ 遙測、逐字稿與評分契約，補齊全 21 個 MCP 工具的 `ToolAnnotations`，並完成核心驗證閘門、工作生命週期／租約、Git Hooks／Relink、匯出匯入與知識一致性、逐字稿索引，以及 SmileWork Studio 前後端的 P0／P1／P2 缺陷修復。
+
+### 新增
+
+- WorkBee v0.4.0+ 遙測契約與 migration 0007（`#33`）：`telemetry ingest` 同時支援巢狀物件與舊版扁平欄位，支援 `maxSteps = 0`（無上限），補齊 `telemetry.jsonl.1..N` 多檔輪替、linked worktree 反查主專案、`~/.config/workbee/config.toml` 的 `data_dir` 解析，以及從 `raw_json` 自動回填既有歸零指標。
+- 全 21 個 MCP 工具補齊 `ToolAnnotations`（`#32`）：為每個工具加上 `readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint` 與載入期防護；透過精簡 `worker` schema 敘述維持 12 個工具與 3,000 `o200k_base` token 硬上限。
+- WorkBee 逐字稿契約升級與專案歸屬（`#37`）：放寬 `workId`／`toolName` 為選填、解析 `user` 訊息首部 worktree 標頭並交叉比對 `run_telemetry` 與專案登記表，並以 state contract 版本自動重播補回先前被跳過的對話。
+- 文件同步（`#39`）：更新 `docs/hosts/workbee.md` 與 `docs/hosts/README.md`，補齊 WorkBee v0.4.0+ 遙測、逐字稿、MCP Annotations 與 ACP 調度說明。
+
+### 變更
+
+- 評分引擎與 Scorecard 升級（`#35`）：識別 `stalled`／`context_exhausted` 中止狀態、`maxSteps = 0` 排除出 `stepEfficiency` 分母並在 Scorecard 顯示 `steps <n>/∞`、`cacheHitRate` 上界夾緊至 `1`，Orchestrator 無遙測時 `planCostRaw`／`planCostMedian` 改為 `null`。
+- `knowledge_read` 回傳的 `entry` 補上樂觀鎖欄位 `version` 與 `scopePaths`（`#44`）；`work_complete` 與 `work_review` 統一經由 `requireWorkProject` 解析專案（`#44`）。
+
+### 修正
+
+- 驗證閘門、工作生命週期與租約安全（`#31`、`#40`、`#44`）：修補 `scanUnifiedDiff` hunk 行號追蹤、合約 `cwd` 端到端串接、以 NFA 狀態機實作 `scopePatternsOverlap`、非 git 與長窗迴圈熔斷、`resolveWorkRoot` 同專案歸屬與相對／`~/` 路徑解析、主代理代續期與過期租約換 session 接手、低風險 `bugfix` 通過後新鮮度檢查、`contractOverrideRecord` 稽核判定、交易內 `refreshBaseCommit`、`diff-hygiene` untracked 檔案歸屬，以及雙程序併發 `ALTER TABLE` 升級保護。
+- Git 環境隔離、Hooks 與專案 Relink（`#34`）：呼叫 git 子程序前清除 `GIT_*` 環境變數、修正 `prepare-commit-msg` trailer 位置與空訊息保護、`hooks check` 提高 `maxBuffer` 至 64 MiB 並加上 `--no-ext-diff` 與 `core.quotepath=off`、修正 `project relink` 旗標解析與他專案衝突防護並同步 rebase `work_items.worktree_path`。
+- 匯出匯入與知識一致性（`#36`、`#44`）：修正 `exportCurrent` 由 `knowledge-store/` 解析快照並防路徑逃逸、`importPackage` 改存相對快照路徑且不再將 `current_version` 倒退、`knowledge_promote` 保留 `scopePaths`、`knowledge_revert` 阻擋 `retired` 項目、`health.ts` 僅計入 `read`/`brief_hit` 並以 `IS NULL` 正確統計全域命中。
+- MCP 環境隔離與 Studio 前後端（`#38`、`#42`、`#43`）：`ToolContext` 透傳 `env`/`cwd` 至 `status`/`transcript_*`/`verify_run`；Studio 知識 CRUD 改走內容檢查與檔案落地、`KNOWLEDGE_ENTRY_NOT_FOUND` 回 404、`RealtimeHub` 透傳 `env` 並補齊 `run_telemetry` 水印與超過 100 筆事件分批讀取；修正前端 `TranscriptsWorkspace` 回應契約崩潰、`WorkInspector` 移除誤傳 `takeover` 並補上 `handoff`/`rulings` 與最新 3 筆證據、`LiveAgents` 已結案工作不掛過期租約警示、`ScorecardWorkspace` 跨專案反查，以及 CLI 旗標與 `/api/signals` 邊界驗證。
+- 逐字稿索引與讀取邊界（`#41`）：清理孤兒 `sessions` 紀錄、`readFromOffset` 迴圈補讀完整資料、保留 OpenCode v1 損壞 part 的回合、修正 `transcript_read` `nextTurn` 與 `transcript_search` `hasMore` 判斷。
+
+### 已知限制
+
+- 延續 0.5.0 的匯出與看板結構限制：`smilework-export` v1 尚未包含知識 `scopePaths` 與工作 `baseCommit` 獨立欄位；SmileWork Studio（`apps/web`）仍從原始碼啟動且只綁定 loopback；`workbeeDataDir` 僅以唯讀方式存取，外接硬碟未掛載時不建立目錄也不更新遙測與對話。
+
 ## 0.5.0 - 2026-12-05
 
 這個版本加入多路工蜂（Swarm）租約調度、綁定 worktree 驗證與 WorkBee 遙測／評分體系，補齊 WorkBee 對話索引、選配 `SmileWork-Id` commit trailer hook，以及 SmileWork Studio 的 Swarm Live 與評分總覽工作區，並新增 `llms.txt` 與 SEO 強化。

@@ -1,6 +1,6 @@
 # SmileWork
 
-> SmileWork is a local-first Model Context Protocol (MCP) stdio server, CLI, and optional local web console (`SmileWork Studio`) shared across AI coding agents. Version 0.5.0 stores projects, work items, server-issued verification evidence, signals, versioned knowledge, swarm run telemetry, and multi-host transcript indexes in a single local SQLite database (`~/.smilework/`). SmileWork never calls LLMs and makes no network requests.
+> SmileWork is a local-first Model Context Protocol (MCP) stdio server, CLI, and optional local web console (`SmileWork Studio`) shared across AI coding agents. Version 0.6.0 stores projects, work items, server-issued verification evidence, signals, versioned knowledge, swarm run telemetry, and multi-host transcript indexes in a single local SQLite database (`~/.smilework/`). SmileWork never calls LLMs and makes no network requests.
 
 SmileWork enforces completion and review gates in code rather than prompt conventions. Agents connect over MCP stdio using one of three fixed tool profiles (`worker`: 12 tools within a 3,000 `o200k_base` token budget, `curator`: 15 tools, `full`: 21 tools). Multiple hosts (Claude Code, OpenCode, Codex, Pi, and WorkBee swarm workers) can share the same project database concurrently via SQLite WAL mode and `busy_timeout`.
 
