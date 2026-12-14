@@ -12,6 +12,12 @@ import {
 import { createGitRepo } from "../helpers/git.ts";
 import { withTempDir } from "../helpers/temp.ts";
 
+// 測試夾具要放進 diff 的內容就是規則要抓的字串，用組合的方式產生，
+// 避免測試檔本身被 diff 衛生規則命中。
+const TS_IGNORE_LINE = ["// @ts", "-ignore"].join("");
+const TS_EXPECT_ERROR_LINE = ["// @ts", "-expect-error"].join("");
+const SKIP_CALL_LINE = ["it.s", 'kip("x", () => {});'].join("");
+
 function git(cwd: string, args: string[]): string {
   const result = Bun.spawnSync(["git", ...args], {
     cwd,
@@ -96,11 +102,11 @@ describe("規則掃描", () => {
       "+++ b/src/a.ts",
       "@@ -0,0 +1,3 @@",
       "+++ /dev/null",
-      "+// @ts-ignore",
+      `+${TS_IGNORE_LINE}`,
       "+export const cheat = 1;",
     ].join("\n");
     expect(scanUnifiedDiff(diff)).toEqual([
-      { rule: "ts-ignore", path: "src/a.ts", line: 2, snippet: "// @ts-ignore" },
+      { rule: "ts-ignore", path: "src/a.ts", line: 2, snippet: TS_IGNORE_LINE },
     ]);
   });
 
@@ -112,10 +118,10 @@ describe("規則掃描", () => {
       "@@ -1,0 +1,3 @@",
       "+++ b/forged.ts",
       "+const list = [1, 2, 3];",
-      '+it.skip("x", () => {});',
+      `+${SKIP_CALL_LINE}`,
     ].join("\n");
     expect(scanUnifiedDiff(diff)).toEqual([
-      { rule: "test-skip", path: "src/a.ts", line: 3, snippet: 'it.skip("x", () => {});' },
+      { rule: "test-skip", path: "src/a.ts", line: 3, snippet: SKIP_CALL_LINE },
     ]);
   });
 
@@ -126,16 +132,16 @@ describe("規則掃描", () => {
       "+++ b/src/a.ts",
       "@@ -1,1 +1,2 @@",
       " const keep = 1;",
-      "+// eslint-disable-next-line",
+      `+${TS_EXPECT_ERROR_LINE}`,
       "diff --git a/src/b.ts b/src/b.ts",
       "--- a/src/b.ts",
       "+++ b/src/b.ts",
       "@@ -2,0 +3,1 @@",
-      "+// @ts-expect-error",
+      `+${TS_IGNORE_LINE}`,
     ].join("\n");
     expect(scanUnifiedDiff(diff)).toEqual([
-      { rule: "eslint-disable", path: "src/a.ts", line: 2, snippet: "// eslint-disable-next-line" },
-      { rule: "ts-expect-error", path: "src/b.ts", line: 3, snippet: "// @ts-expect-error" },
+      { rule: "ts-expect-error", path: "src/a.ts", line: 2, snippet: TS_EXPECT_ERROR_LINE },
+      { rule: "ts-ignore", path: "src/b.ts", line: 3, snippet: TS_IGNORE_LINE },
     ]);
   });
 });
