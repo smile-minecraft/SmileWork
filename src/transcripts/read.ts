@@ -168,21 +168,20 @@ export function readTranscriptSession(
 
   for (const row of rows) {
     const turn = row.turn;
-    if (turn !== currentTurn) {
-      if (turnsSeen >= maxTurns) {
-        truncated = true;
-        truncatedBy = "turns";
-        nextTurn = turn;
-        break;
-      }
-      turnsSeen += 1;
-      currentTurn = turn;
+    const startsTurn = turn !== currentTurn;
+    if (startsTurn && turnsSeen >= maxTurns) {
+      truncated = true;
+      truncatedBy = "turns";
+      nextTurn = turn;
+      break;
     }
 
     const remaining = maxChars - usedChars;
     if (remaining <= 0) {
+      // 這一回合連一則都還來不及輸出，續讀要從這個回合重新開始。
       truncated = true;
       truncatedBy = "chars";
+      nextTurn = turn;
       break;
     }
 
@@ -196,9 +195,16 @@ export function readTranscriptSession(
       ...(row.at ? { at: row.at } : {}),
     });
     usedChars += textLength(text);
+    // 只有真的輸出內容的回合才算數，否則 maxChars 用完時會多算一個回合。
+    if (startsTurn) {
+      turnsSeen += 1;
+      currentTurn = turn;
+    }
     if (length > remaining) {
+      // 這一則只輸出到一半，該回合還有內容沒讀完，續讀時從同一個回合重讀。
       truncated = true;
       truncatedBy = "chars";
+      nextTurn = turn;
       break;
     }
   }

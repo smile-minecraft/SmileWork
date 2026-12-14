@@ -3,6 +3,7 @@ import { buildTranscriptIndex } from "../../src/transcripts/indexer.ts";
 import { readTranscriptSession } from "../../src/transcripts/read.ts";
 import { SmileworkError } from "../../src/shared/errors.ts";
 import {
+  claudeAssistant,
   claudeUser,
   fixturePath,
   withTranscriptEnv,
@@ -235,6 +236,101 @@ describe("讀取對話", () => {
       const data = result.data as ReadData;
       expect(data.entries[0]?.text).toContain("[REDACTED]");
       expect(data.entries[0]?.text).not.toContain(fakeToken);
+    });
+  });
+
+  test("maxChars 用完時回報續讀的 nextTurn，turnsSeen 只算已輸出的回合", async () => {
+    await withTranscriptEnv("read-chars-next-turn", async (context) => {
+      // 第一回合剛好 100 字，maxChars 在第二回合開頭就用完。
+      await writeClaudeJsonl(context.fakeHome, "chars.jsonl", [
+        claudeUser("Q".repeat(50), {
+          sessionId: "claude-chars-1",
+          timestamp: "2026-11-01T12:00:00.000Z",
+        }),
+        claudeAssistant("A".repeat(50), {
+          sessionId: "claude-chars-1",
+          timestamp: "2026-11-01T12:00:01.000Z",
+        }),
+        claudeUser("second turn question", {
+          sessionId: "claude-chars-1",
+          timestamp: "2026-11-01T12:00:02.000Z",
+        }),
+      ]);
+      const env = {
+        ...context.env,
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "codex,opencode",
+      };
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+
+      const result = readTranscriptSession(
+        { sessionRef: "claude:claude-chars-1", maxTurns: 5, maxChars: 100 },
+        { env, dbPath: context.dbPath },
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const data = result.data as ReadData;
+      expect(data.entries.map((entry) => entry.turn)).toEqual([1, 1]);
+      expect(data.returnedChars).toBe(100);
+      expect(data.truncated).toBe(true);
+      expect(data.truncatedBy).toBe("chars");
+      // 第二回合完全沒有輸出，續讀要從第二回合開始，回合數只能算 1。
+      expect(data.nextTurn).toBe(2);
+      expect(result.summary).toContain("（1 個回合）");
+
+      const next = readTranscriptSession(
+        {
+          sessionRef: "claude:claude-chars-1",
+          fromTurn: data.nextTurn ?? 1,
+          maxTurns: 5,
+          maxChars: 100,
+        },
+        { env, dbPath: context.dbPath },
+      );
+      expect(next.ok).toBe(true);
+      if (!next.ok) return;
+      const nextData = next.data as ReadData;
+      expect(nextData.entries.map((entry) => entry.turn)).toEqual([2]);
+      expect(nextData.truncated).toBe(false);
+    });
+  });
+
+  test("單筆內容被截斷時仍回報該回合為續讀起點", async () => {
+    await withTranscriptEnv("read-chars-partial-entry", async (context) => {
+      // 第一回合 90 字，第二回合的訊息只來得及輸出 10 字。
+      await writeClaudeJsonl(context.fakeHome, "partial.jsonl", [
+        claudeUser("Q".repeat(45), {
+          sessionId: "claude-partial-1",
+          timestamp: "2026-11-01T12:00:00.000Z",
+        }),
+        claudeAssistant("A".repeat(45), {
+          sessionId: "claude-partial-1",
+          timestamp: "2026-11-01T12:00:01.000Z",
+        }),
+        claudeUser("second turn question", {
+          sessionId: "claude-partial-1",
+          timestamp: "2026-11-01T12:00:02.000Z",
+        }),
+      ]);
+      const env = {
+        ...context.env,
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "codex,opencode",
+      };
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+
+      const result = readTranscriptSession(
+        { sessionRef: "claude:claude-partial-1", maxTurns: 5, maxChars: 100 },
+        { env, dbPath: context.dbPath },
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const data = result.data as ReadData;
+      expect(data.entries.map((entry) => entry.turn)).toEqual([1, 1, 2]);
+      expect(data.entries[2]?.text).toHaveLength(10);
+      expect(data.returnedChars).toBe(100);
+      expect(data.truncatedBy).toBe("chars");
+      // 第二回合只輸出半則，續讀要從第二回合重讀。
+      expect(data.nextTurn).toBe(2);
+      expect(result.summary).toContain("（2 個回合）");
     });
   });
 });

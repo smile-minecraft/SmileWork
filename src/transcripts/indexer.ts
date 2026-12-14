@@ -476,8 +476,30 @@ function collectJsonlFiles(
       deleteEntriesForOrigin(db, source, row.path);
       deleteSourceFileRow(db, source, row.path);
       db.query("DELETE FROM warnings WHERE source = ? AND origin = ?").run(source, row.path);
+      deleteSessionRowIfEmpty(db, source, row.session_ref);
     });
   }
+}
+
+/**
+ * 來源檔被刪除（使用者清除或 WorkBee GC 清掉舊逐字稿）後，sessions 列會變成孤兒，
+ * transcript_read 就會回空陣列而不是 NOT_FOUND。同一個 session 可能還有多個來源檔，
+ * 因此只在 entries 與 source_files 都沒有殘留時才刪。
+ */
+function deleteSessionRowIfEmpty(db: Database, source: string, sessionRef: string): void {
+  const remainingEntries = db
+    .query<{ count: number }, [string, string]>(
+      "SELECT COUNT(*) AS count FROM entries WHERE source = ? AND session_ref = ?",
+    )
+    .get(source, sessionRef);
+  if ((remainingEntries?.count ?? 0) > 0) return;
+  const remainingFiles = db
+    .query<{ count: number }, [string, string]>(
+      "SELECT COUNT(*) AS count FROM source_files WHERE source = ? AND session_ref = ?",
+    )
+    .get(source, sessionRef);
+  if ((remainingFiles?.count ?? 0) > 0) return;
+  db.query("DELETE FROM sessions WHERE source = ? AND session_ref = ?").run(source, sessionRef);
 }
 
 function discoverJsonlFiles(root: string): string[] {
@@ -707,17 +729,48 @@ function parseStateJson(value: string | undefined): unknown {
   }
 }
 
-function readFromOffset(path: string, offset: number, size: number): Buffer {
+/** 具位置參數的讀取函式簽章；測試可注入只回部分位元組的實作。 */
+export type PositionalRead = (
+  fd: number,
+  buffer: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+) => number;
+
+export function readFromOffset(
+  path: string,
+  offset: number,
+  size: number,
+  read: PositionalRead = readSyncAt,
+): Buffer {
   const length = Math.max(0, size - offset);
   if (length === 0) return Buffer.alloc(0);
   const fd = openSync(path, "r");
   try {
     const buffer = Buffer.alloc(length);
-    readSync(fd, buffer, 0, length, offset);
-    return buffer;
+    let filled = 0;
+    // readSync 可能 short read（一次只回部分位元組），要讀到讀滿或 EOF，
+    // 否則 Buffer.alloc 的尾端會留下 NUL bytes，讓逐字稿解析出半截的 JSON 行。
+    while (filled < length) {
+      const bytesRead = read(fd, buffer, filled, length - filled, offset + filled);
+      if (bytesRead <= 0) break;
+      filled += bytesRead;
+    }
+    return filled === length ? buffer : buffer.subarray(0, filled);
   } finally {
     closeSync(fd);
   }
+}
+
+function readSyncAt(
+  fd: number,
+  buffer: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+): number {
+  return readSync(fd, buffer, offset, length, position);
 }
 
 function increment(map: Map<string, number>, key: string): void {
@@ -794,10 +847,13 @@ function indexOpencode(
 
       const sourceMessageIds = listOpencodeMessageIds(sourceDb, schema, session.sessionId);
       const indexedMessages = db
-        .query<{ message_ref: string }, [string]>(
-          "SELECT message_ref FROM opencode_messages WHERE session_ref = ?",
+        .query<{ message_ref: string; turn: number }, [string]>(
+          "SELECT message_ref, turn FROM opencode_messages WHERE session_ref = ?",
         )
         .all(sessionRef);
+      const recordedTurns = new Map(
+        indexedMessages.map((row) => [row.message_ref, row.turn] as const),
+      );
       const removedMessages = indexedMessages
         .map((row) => row.message_ref)
         .filter((messageRef) => !sourceMessageIds.has(messageRef));
@@ -810,10 +866,11 @@ function indexOpencode(
 
       withImmediateTransaction(db, () => {
         for (const messageRef of unreadableMessages) {
+          // 讀不懂的訊息只清 entries；opencode_messages 的 turn 對應要留著，
+          // 否則重讀時會把它當成新訊息重算 turn，後面所有 user 訊息的 turn 都會位移。
           deleteEntriesForOrigin(db, "opencode", messageRef);
-          db.query(
-            "DELETE FROM opencode_messages WHERE session_ref = ? AND message_ref = ?",
-          ).run(sessionRef, messageRef);
+          const recorded = recordedTurns.get(messageRef);
+          if (recorded !== undefined) lastTurn = Math.max(lastTurn, recorded);
         }
 
         for (const message of changes.messages) {
