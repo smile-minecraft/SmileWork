@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import { openDatabase } from "../db/index.ts";
 import { withImmediateTransaction } from "../db/transaction.ts";
+import { gitLocationFor } from "../project/git.ts";
 import { canonicalizePath, resolveWorkbeeDataDir } from "../shared/paths.ts";
 import { nowIso } from "../shared/time.ts";
 import { parseTelemetryLine, type TelemetryLine } from "./types.ts";
@@ -11,7 +12,13 @@ const INODE_KEY = "telemetry.workbee.inode";
 const OFFSET_KEY = "telemetry.workbee.offset";
 
 const SOURCE_FILE = "telemetry.jsonl";
-const ROTATED_FILE = "telemetry.jsonl.1";
+/** 輪替檔最多往回找幾層，避免異常檔案系統上無止盡掃描。 */
+const MAX_ROTATED_FILES = 32;
+
+/** 輪替檔依序是 telemetry.jsonl.1、.2、…；數字越大越舊。 */
+function rotatedFilePath(dataDir: string, index: number): string {
+  return join(dataDir, `${SOURCE_FILE}.${index}`);
+}
 
 /** 匯入結果；`warnings` 為非致命提示，呼叫端不該因此視為失敗。 */
 export interface TelemetryIngestReport {
@@ -25,6 +32,8 @@ export interface TelemetryIngestReport {
   readonly offset: number | null;
   readonly inode: number | null;
   readonly rotated: boolean;
+  /** 輪替補讀時命中 knownInode 的檔案（例如 telemetry.jsonl.2）；沒補讀時為 null。 */
+  readonly rotatedFile: string | null;
   readonly truncated: boolean;
 }
 
@@ -94,6 +103,64 @@ function withFile<T>(path: string, run: (fd: number) => T): T {
   }
 }
 
+interface RotatedBackfill {
+  /** 依時間順序排好的補讀批次：命中檔尾端殘餘，再往 .N−1 … .1 讀回去。 */
+  readonly batches: readonly string[][];
+  /** 命中 knownInode 的輪替檔路徑；找不到時為 null。 */
+  readonly matchedPath: string | null;
+  /** 命中檔尾端未能補齊的半行位元組數。 */
+  readonly remainder: number;
+}
+
+/**
+ * 輪替時 knownInode 會被往後推：每多輪替一次就從 .1 變成 .2、.3⋯。
+ * 由 .1 往上掃到第一個不存在的編號為止，找到 knownInode 後從它的已知偏移量補讀，
+ * 再依時間順序讀回比它新的輪替檔（.N−1 … .1）。
+ */
+function collectRotatedBackfill(
+  dataDir: string,
+  knownInode: number,
+  knownOffset: number,
+): RotatedBackfill {
+  const rotatedPaths: string[] = [];
+  for (let index = 1; index <= MAX_ROTATED_FILES; index += 1) {
+    const path = rotatedFilePath(dataDir, index);
+    if (!existsSync(path)) break;
+    rotatedPaths.push(path);
+  }
+
+  const matchedIndex = rotatedPaths.findIndex((path) => {
+    try {
+      return statSync(path).ino === knownInode;
+    } catch {
+      return false;
+    }
+  });
+  if (matchedIndex < 0) return { batches: [], matchedPath: null, remainder: 0 };
+
+  const batches: string[][] = [];
+  let remainder = 0;
+  const matchedPath = rotatedPaths[matchedIndex]!;
+
+  withFile(matchedPath, (fd) => {
+    const stats = fstatSync(fd);
+    if (stats.ino !== knownInode) return;
+    const tail = readCompleteLines(fd, knownOffset);
+    if (tail.lines.length > 0) batches.push([...tail.lines]);
+    remainder = Math.max(0, stats.size - (knownOffset + tail.consumed));
+  });
+
+  // .1 → .N 之間，編號比命中檔小的是「比它新」的輪替檔，依時間順序（編號大到小）補讀。
+  for (let index = matchedIndex - 1; index >= 0; index -= 1) {
+    withFile(rotatedPaths[index]!, (fd) => {
+      const batch = readCompleteLines(fd, 0);
+      if (batch.lines.length > 0) batches.push([...batch.lines]);
+    });
+  }
+
+  return { batches, matchedPath, remainder };
+}
+
 function readCursor(db: Database): StoredCursor {
   const rows = db
     .query<{ key: string; value: string }, [string, string]>(
@@ -118,11 +185,15 @@ function writeCursor(db: Database, inode: number, offset: number, now: string): 
   statement.run(OFFSET_KEY, String(offset), now);
 }
 
-/** project_id 的四段補齊；每段都只回傳實際存在的參照，找不到就往下一個來源找。 */
+/**
+ * project_id 的補齊順序：JSON 的 projectId > workId 所屬專案 > 已登記路徑 >
+ * git 反查（linked worktree）。每段都只回傳實際存在的參照，找不到就往下一段找。
+ */
 class ProjectResolver {
   readonly #db: Database;
   readonly #canonicalRoots = new Map<string, string>();
   readonly #canonicalPathCache = new Map<string, string>();
+  readonly #gitProjectCache = new Map<string, string | null>();
   #rootsLoaded = false;
 
   constructor(db: Database) {
@@ -159,7 +230,38 @@ class ProjectResolver {
   #projectIdForRoot(projectRoot: string | null): string | null {
     if (projectRoot === null) return null;
     if (!this.#rootsLoaded) this.#loadRoots();
-    return this.#canonicalRoots.get(this.#canonicalize(projectRoot)) ?? null;
+    const canonical = this.#canonicalize(projectRoot);
+    return this.#canonicalRoots.get(canonical) ?? this.#projectIdForGitWorktree(canonical);
+  }
+
+  /**
+   * 沒有登記在 project_worktrees 的 linked worktree（例如 T3 Code 自己開的 worktree）
+   * 單看路徑對不到專案；用 git 解出 common dir 與主 worktree，再回查已登記的專案。
+   */
+  #projectIdForGitWorktree(canonicalRoot: string): string | null {
+    const cached = this.#gitProjectCache.get(canonicalRoot);
+    if (cached !== undefined) return cached;
+
+    const location = gitLocationFor(canonicalRoot);
+    let projectId: string | null = null;
+    if (location !== null) {
+      projectId =
+        this.#projectIdByCommonDir(location.commonDir) ??
+        this.#canonicalRoots.get(location.mainWorktreePath) ??
+        this.#canonicalRoots.get(location.rootPath) ??
+        null;
+    }
+    this.#gitProjectCache.set(canonicalRoot, projectId);
+    return projectId;
+  }
+
+  #projectIdByCommonDir(commonDir: string): string | null {
+    const row = this.#db
+      .query<{ project_id: string }, [string]>(
+        "SELECT project_id FROM projects WHERE common_dir = ?",
+      )
+      .get(commonDir);
+    return row === null ? null : row.project_id;
   }
 
   #canonicalize(path: string): string {
@@ -205,8 +307,9 @@ const INSERT_TELEMETRY = `
     run_id, session_id, project_id, work_id, project_root, worktree_path, branch_name,
     harness, harness_version, model, profile, prompt_prefix_hash,
     started_at, ended_at, duration_ms, stop_reason,
+    base_commit, completed_commit, tags_json,
     steps, max_steps, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
-    prefix_drift_count, broker_cache_hits, broker_cache_misses,
+    prefix_drift_count, broker_cache_hits, broker_cache_misses, broker_cache_rejections,
     codemode_search_calls, codemode_exec_calls, codemode_host_calls, preflight_rejects,
     sandbox_oom_kills, sandbox_timeouts, output_spill_count, policy_denies,
     loop_breaker_trips, compaction_count, exec_queue_wait_ms, ram_throttle_ms,
@@ -215,8 +318,9 @@ const INSERT_TELEMETRY = `
     ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?,
     ?, ?, ?, ?,
-    ?, ?, ?, ?, ?, ?,
     ?, ?, ?,
+    ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?,
     ?, ?, ?, ?,
     ?, ?, ?, ?,
     ?, ?, ?, ?,
@@ -281,6 +385,9 @@ function ingestLines(
       line.endedAt,
       line.durationMs,
       line.stopReason,
+      line.baseCommit,
+      line.completedCommit,
+      line.tagsJson,
       line.steps,
       line.maxSteps,
       line.inputTokens,
@@ -290,6 +397,7 @@ function ingestLines(
       line.prefixDriftCount,
       line.brokerCacheHits,
       line.brokerCacheMisses,
+      line.brokerCacheRejections,
       line.codemodeSearchCalls,
       line.codemodeExecCalls,
       line.codemodeHostCalls,
@@ -352,6 +460,7 @@ export function ingestTelemetry(options: TelemetryIngestOptions = {}): Telemetry
     offset: null,
     inode: null,
     rotated: false,
+    rotatedFile: null,
     truncated: false,
   });
 
@@ -381,22 +490,15 @@ export function ingestTelemetry(options: TelemetryIngestOptions = {}): Telemetry
         knownOffset !== null &&
         currentSize < knownOffset;
 
-      // 輪替時先補讀 .1 尾端殘餘行，再從新檔開頭讀。
+      // 輪替時先補讀 knownInode 所在的輪替檔（.1 … .N），再從新檔開頭讀。
       const batches: string[][] = [];
-      let backfilled = false;
+      let rotatedFile: string | null = null;
       let rotatedRemainder = 0;
       if (rotated && knownInode !== null && knownOffset !== null) {
-        const rotatedPath = join(dataDir, ROTATED_FILE);
-        if (existsSync(rotatedPath)) {
-          withFile(rotatedPath, (rotatedFd) => {
-            const rotatedStats = fstatSync(rotatedFd);
-            if (rotatedStats.ino !== knownInode) return;
-            const backfill = readCompleteLines(rotatedFd, knownOffset);
-            batches.push([...backfill.lines]);
-            backfilled = true;
-            rotatedRemainder = Math.max(0, rotatedStats.size - (knownOffset + backfill.consumed));
-          });
-        }
+        const backfill = collectRotatedBackfill(dataDir, knownInode, knownOffset);
+        batches.push(...backfill.batches.map((batch) => [...batch]));
+        rotatedFile = backfill.matchedPath === null ? null : basename(backfill.matchedPath);
+        rotatedRemainder = backfill.remainder;
       }
 
       const startOffset = knownInode === null || rotated || truncated ? 0 : (knownOffset ?? 0);
@@ -409,7 +511,7 @@ export function ingestTelemetry(options: TelemetryIngestOptions = {}): Telemetry
         rotated,
         truncated,
         batches,
-        backfilled,
+        rotatedFile,
         rotatedRemainder,
         nextOffset: startOffset + primary.consumed,
       };
@@ -422,12 +524,14 @@ export function ingestTelemetry(options: TelemetryIngestOptions = {}): Telemetry
         `遙測檔長度小於已記錄偏移量（${snapshot.currentSize} < ${cursor.offset}），從檔頭重讀：${sourcePath}`,
       );
     }
-    if (snapshot.rotated && !snapshot.backfilled) {
-      warnings.push(`偵測到遙測檔輪替，但找不到可補讀的 ${ROTATED_FILE}：${dataDir}`);
+    if (snapshot.rotated && snapshot.rotatedFile === null) {
+      warnings.push(
+        `偵測到遙測檔輪替，但在 ${SOURCE_FILE}.1 到 .${MAX_ROTATED_FILES} 之間找不到 offset 所屬的檔案：${dataDir}`,
+      );
     }
     if (snapshot.rotatedRemainder > 0) {
       warnings.push(
-        `${ROTATED_FILE} 尾端有 ${snapshot.rotatedRemainder} 位元組未換行的半行，輪替後無法補齊：${dataDir}`,
+        `${snapshot.rotatedFile ?? SOURCE_FILE} 尾端有 ${snapshot.rotatedRemainder} 位元組未換行的半行，輪替後無法補齊：${dataDir}`,
       );
     }
 
@@ -458,6 +562,7 @@ export function ingestTelemetry(options: TelemetryIngestOptions = {}): Telemetry
       offset: nextOffset,
       inode: snapshot.currentInode,
       rotated: snapshot.rotated,
+      rotatedFile: snapshot.rotatedFile,
       truncated: snapshot.truncated,
     };
   } finally {

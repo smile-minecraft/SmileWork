@@ -26,9 +26,11 @@ function printReport(report: TelemetryIngestReport): void {
     const field = skip.field === null ? "" : `（${skip.field}）`;
     console.log(`  跳過原因 ${skip.reason}${field}：${skip.detail} × ${skip.count}`);
   }
+  const rotatedDetail =
+    report.rotatedFile === null ? "" : `（補讀 ${report.rotatedFile}）`;
   console.log(
     `游標：offset ${report.offset ?? "未記錄"}；inode ${report.inode ?? "未記錄"}；` +
-      `輪替 ${report.rotated ? "是" : "否"}；截斷重讀 ${report.truncated ? "是" : "否"}`,
+      `輪替 ${report.rotated ? "是" : "否"}${rotatedDetail}；截斷重讀 ${report.truncated ? "是" : "否"}`,
   );
 }
 

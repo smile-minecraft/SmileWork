@@ -7,6 +7,8 @@ export {
 export {
   STOP_REASONS,
   REQUIRED_TELEMETRY_FIELDS,
+  NESTED_TELEMETRY_GROUPS,
+  flattenTelemetryRecord,
   parseTelemetryLine,
   telemetryLineSchema,
   type StopReason,

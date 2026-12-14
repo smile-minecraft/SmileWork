@@ -52,8 +52,71 @@ function readWorkbeeDataDirSetting(env: NodeJS.ProcessEnv): string | null {
 }
 
 /**
- * WorkBee 資料目錄的四層優先序：
- * SMILEWORK_WORKBEE_DATA_DIR > WORKBEE_DATA_DIR > config.jsonc 的 workbeeDataDir > ~/.workbee。
+ * WorkBee 設定檔路徑：WORKBEE_CONFIG 優先，其次 $XDG_CONFIG_HOME/workbee/config.toml，
+ * 預設 ~/.config/workbee/config.toml。
+ */
+export function workbeeConfigPath(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  const configured = env.WORKBEE_CONFIG?.trim();
+  if (configured) return expandHome(configured, home);
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  if (xdg) return join(expandHome(xdg, home), "workbee", "config.toml");
+  return join(home, ".config", "workbee", "config.toml");
+}
+
+/** TOML 純量字串：去掉 "..." 或 '...' 的引號與註解，裸值同樣支援。 */
+function tomlStringValue(raw: string): string | null {
+  const value = raw.trim();
+  if (value === "") return null;
+  const quote = value[0];
+  if (quote === '"' || quote === "'") {
+    const end = value.indexOf(quote, 1);
+    return end < 0 ? null : value.slice(1, end);
+  }
+  const hash = value.indexOf("#");
+  const bare = (hash < 0 ? value : value.slice(0, hash)).trim();
+  return bare === "" ? null : bare;
+}
+
+/**
+ * 讀 WorkBee 的 config.toml（`[storage]` 的 `data_dir`）。只需要一個鍵，
+ * 因此逐行追蹤 section 與 key，不引入完整的 TOML 解析器。
+ */
+function readWorkbeeConfigDataDir(env: NodeJS.ProcessEnv, home: string): string | null {
+  let text: string;
+  try {
+    text = readFileSync(workbeeConfigPath(env, home), "utf8");
+  } catch {
+    return null;
+  }
+
+  let section = "";
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const header = /^\[([^\]]+)\]$/.exec(trimmed);
+    if (header !== null) {
+      section = header[1]!.trim();
+      continue;
+    }
+    const assignment = /^([A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(trimmed);
+    if (assignment === null) continue;
+    const key = assignment[1]!;
+    // 支援 `[storage]` 內的 `data_dir` 與頂層的 `storage.data_dir` 兩種寫法。
+    const fullKey = section === "" ? key : `${section}.${key}`;
+    if (fullKey !== "storage.data_dir") continue;
+    const value = tomlStringValue(assignment[2]!);
+    return value === null ? null : (value.trim() === "" ? null : value.trim());
+  }
+  return null;
+}
+
+/**
+ * WorkBee 資料目錄的優先序：
+ * SMILEWORK_WORKBEE_DATA_DIR > WORKBEE_DATA_DIR > config.jsonc 的 workbeeDataDir
+ * > WorkBee config.toml 的 [storage] data_dir > ~/.workbee。
  * 只解析路徑，不建立目錄；空字串視為未設定。
  */
 export function resolveWorkbeeDataDir(
@@ -64,6 +127,8 @@ export function resolveWorkbeeDataDir(
   if (fromEnv) return expandHome(fromEnv, home);
   const fromConfig = readWorkbeeDataDirSetting(env);
   if (fromConfig) return expandHome(fromConfig, home);
+  const fromWorkbeeConfig = readWorkbeeConfigDataDir(env, home);
+  if (fromWorkbeeConfig) return expandHome(fromWorkbeeConfig, home);
   return join(home, ".workbee");
 }
 

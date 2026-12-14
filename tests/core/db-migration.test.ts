@@ -74,7 +74,7 @@ describe("資料庫與 migration", () => {
           .query<{ version: number }, []>("SELECT version FROM schema_migrations ORDER BY version")
           .all()
           .map((row) => row.version);
-        expect(migrations).toEqual([1, 2, 3, 4, 5, 6]);
+        expect(migrations).toEqual([1, 2, 3, 4, 5, 6, 7]);
       } finally {
         db.close();
       }
@@ -253,6 +253,207 @@ describe("資料庫與 migration", () => {
     });
   });
 
+  test("0007 放寬 telemetry 約束並從 raw_json 回填計數器、欄位與歸屬", async () => {
+    await withTempDir("migrate-telemetry-v04", async (dir) => {
+      const migrations = join(dir, "migrations");
+      mkdirSync(migrations);
+      const source = migrationsDirectory({});
+      const earlier = [
+        "0001_initial.sql",
+        "0002_work_base_commit.sql",
+        "0003_knowledge_scope_paths.sql",
+        "0004_work_gates_and_loop_guard.sql",
+        "0005_work_worktree_binding.sql",
+        "0006_swarm_leases_and_telemetry.sql",
+      ];
+      for (const name of earlier) {
+        writeFileSync(join(migrations, name), readFileSync(join(source, name), "utf8"), "utf8");
+      }
+
+      const dbPath = join(dir, "db.sqlite");
+      const first = new Database(dbPath);
+      migrate(first, migrations);
+
+      const now = new Date().toISOString();
+      const insertProject = (projectId: string): void => {
+        first
+          .query(
+            `INSERT INTO projects (project_id, common_dir, root_path, created_at, updated_at, last_seen_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(projectId, `/tmp/${projectId}/.git`, `/tmp/${projectId}`, now, now, now);
+      };
+      insertProject("legacy-project");
+      insertProject("other-project");
+      first
+        .query(
+          `INSERT INTO work_items (
+             work_id, project_id, kind, title, status, owner, priority,
+             created_at, updated_at, created_by, updated_by
+           ) VALUES ('legacy-work', 'legacy-project', 'task', '舊工作', 'open', 'build', 'normal', ?, ?, 'build', 'build')`,
+        )
+        .run(now, now);
+
+      const nestedRaw = JSON.stringify({
+        runId: "legacy-nested",
+        sessionId: "legacy-session",
+        tokens: { input: 7000, cacheRead: 2000, cacheWrite: 100, output: 300 },
+        cache: {
+          promptCacheReadRatio: 0.22,
+          brokerCacheHits: 5,
+          brokerCacheMisses: 1,
+          brokerCacheRejections: 2,
+          prefixDriftCount: 4,
+        },
+        codeMode: { execCalls: 6, searchCalls: 1, hostCalls: 8 },
+        guardrails: {
+          preflightRejects: 2,
+          sandboxOomKills: 1,
+          sandboxTimeouts: 3,
+          outputSpillCount: 4,
+          policyDenies: 5,
+          loopBreakerTrips: 6,
+          compactionCount: 7,
+          execQueueWaitMs: 90,
+          ramThrottleMs: 12,
+        },
+        tags: { workId: "legacy-work", projectId: "legacy-project" },
+        baseCommit: "aaaa0001",
+        completedCommit: "bbbb0002",
+      });
+      const insertLegacy = (runId: string, raw: string, overrides: Record<string, string> = {}): void => {
+        first
+          .query(
+            `INSERT INTO run_telemetry (
+               run_id, session_id, project_id, harness, model, started_at, ended_at, duration_ms,
+               stop_reason, max_steps, steps, input_tokens, raw_json, ingested_at
+             ) VALUES (?, 'legacy-session', ?, 'workbee', 'legacy-model', ?, ?, 10, 'completed', 16, 3, 0, ?, ?)`,
+          )
+          .run(runId, overrides.projectId ?? null, now, now, raw, now);
+      };
+      // 舊版解析器把巢狀計數器寫成 0，rename 後的來源仍在 raw_json 裡。
+      insertLegacy("legacy-nested", nestedRaw);
+      // 已經有 project_id 的列不會被 tags.projectId 覆寫。
+      insertLegacy("legacy-assigned", JSON.stringify({ tags: { projectId: "other-project" } }), {
+        projectId: "legacy-project",
+      });
+      first.close();
+
+      writeFileSync(
+        join(migrations, "0007_workbee_v04_telemetry.sql"),
+        readFileSync(join(source, "0007_workbee_v04_telemetry.sql"), "utf8"),
+        "utf8",
+      );
+      const second = new Database(dbPath);
+      try {
+        expect(migrate(second, migrations)).toBe(1);
+
+        const row = second
+          .query<
+            {
+              project_id: string | null;
+              work_id: string | null;
+              base_commit: string | null;
+              completed_commit: string | null;
+              tags_json: string | null;
+              input_tokens: number;
+              cache_read_tokens: number;
+              cache_write_tokens: number;
+              output_tokens: number;
+              prefix_drift_count: number;
+              broker_cache_hits: number;
+              broker_cache_misses: number;
+              broker_cache_rejections: number;
+              codemode_search_calls: number;
+              codemode_exec_calls: number;
+              codemode_host_calls: number;
+              preflight_rejects: number;
+              sandbox_oom_kills: number;
+              sandbox_timeouts: number;
+              output_spill_count: number;
+              policy_denies: number;
+              loop_breaker_trips: number;
+              compaction_count: number;
+              exec_queue_wait_ms: number;
+              ram_throttle_ms: number;
+            },
+            []
+          >(
+            `SELECT project_id, work_id, base_commit, completed_commit, tags_json,
+                    input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+                    prefix_drift_count, broker_cache_hits, broker_cache_misses, broker_cache_rejections,
+                    codemode_search_calls, codemode_exec_calls, codemode_host_calls,
+                    preflight_rejects, sandbox_oom_kills, sandbox_timeouts, output_spill_count,
+                    policy_denies, loop_breaker_trips, compaction_count, exec_queue_wait_ms, ram_throttle_ms
+               FROM run_telemetry WHERE run_id = 'legacy-nested'`,
+          )
+          .get();
+        expect(row).toMatchObject({
+          project_id: "legacy-project",
+          work_id: "legacy-work",
+          base_commit: "aaaa0001",
+          completed_commit: "bbbb0002",
+          input_tokens: 7000,
+          cache_read_tokens: 2000,
+          cache_write_tokens: 100,
+          output_tokens: 300,
+          prefix_drift_count: 4,
+          broker_cache_hits: 5,
+          broker_cache_misses: 1,
+          broker_cache_rejections: 2,
+          codemode_search_calls: 1,
+          codemode_exec_calls: 6,
+          codemode_host_calls: 8,
+          preflight_rejects: 2,
+          sandbox_oom_kills: 1,
+          sandbox_timeouts: 3,
+          output_spill_count: 4,
+          policy_denies: 5,
+          loop_breaker_trips: 6,
+          compaction_count: 7,
+          exec_queue_wait_ms: 90,
+          ram_throttle_ms: 12,
+        });
+        expect(JSON.parse(row?.tags_json ?? "{}")).toEqual({
+          workId: "legacy-work",
+          projectId: "legacy-project",
+        });
+
+        const assigned = second
+          .query<{ project_id: string | null }, []>(
+            "SELECT project_id FROM run_telemetry WHERE run_id = 'legacy-assigned'",
+          )
+          .get();
+        expect(assigned?.project_id).toBe("legacy-project");
+
+        const insert = (overrides: { stopReason?: string; maxSteps?: number } = {}): void => {
+          second
+            .query(
+              `INSERT INTO run_telemetry (
+                 run_id, session_id, harness, model, started_at, ended_at, duration_ms,
+                 stop_reason, max_steps, ingested_at
+               ) VALUES (?, 'session-1', 'workbee', 'test-model', ?, ?, 10, ?, ?, ?)`,
+            )
+            .run(
+              `run-${Math.random()}`,
+              now,
+              now,
+              overrides.stopReason ?? "completed",
+              overrides.maxSteps ?? 16,
+              now,
+            );
+        };
+        expect(() => insert({ stopReason: "stalled" })).not.toThrow();
+        expect(() => insert({ stopReason: "context_exhausted" })).not.toThrow();
+        expect(() => insert({ maxSteps: 0 })).not.toThrow();
+        expect(() => insert({ stopReason: "melted" })).toThrow();
+        expect(() => insert({ maxSteps: -1 })).toThrow();
+      } finally {
+        second.close();
+      }
+    });
+  });
+
   test("連線啟用 WAL、busy_timeout 與 foreign_keys", async () => {
     await withTempHome("pragmas", async (home) => {
       const db = openDatabase({ home });
@@ -278,7 +479,7 @@ describe("資料庫與 migration", () => {
         const count = second
           .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM schema_migrations")
           .get();
-        expect(count?.count).toBe(6);
+        expect(count?.count).toBe(7);
       } finally {
         second.close();
       }
