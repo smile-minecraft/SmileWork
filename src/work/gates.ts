@@ -78,6 +78,11 @@ export interface EvidenceReference {
   script?: string | null;
   /** verify_run 實際傳入 runner 的額外參數（已去掉執行前綴）；無法判定時為 null。 */
   args?: string[] | null;
+  /**
+   * verify_run 實際執行驗證的工作目錄。undefined 表示舊證據沒有記錄（合約的 cwd
+   * 要求沿用寬鬆判定）；null 表示記錄時無法取得 cwd，不能滿足指定 cwd 的合約。
+   */
+  cwd?: string | null;
   summary?: string;
   outputPath?: string | null;
   createdAt?: string;
@@ -91,6 +96,11 @@ export interface WorkspaceSnapshot {
   changesError: string | null;
   /** 專案根目錄宣告的驗證合約；null 代表呼叫端沒有提供專案路徑。 */
   contracts: VerificationContractsState | null;
+  /**
+   * 這個快照對應的專案根目錄；合約要求特定 cwd 時用它解析相對路徑。
+   * null／undefined 代表呼叫端沒有提供，指定 cwd 的合約會 fail closed。
+   */
+  root?: string | null;
 }
 
 export interface DependencyReference {
@@ -588,7 +598,9 @@ export const ACCEPTANCE_CHANGE_KEYWORD = "acceptance-change";
 export type ReproGateReason =
   | "missing-failing-evidence"
   | "no-matching-pass"
-  | "unchanged-tree";
+  | "unchanged-tree"
+  | "stale-pass"
+  | "pass-overridden";
 
 export interface ReproGateOptions {
   /** 用在訊息裡的動作，例如「送審」或「結案」。 */
@@ -625,12 +637,40 @@ function reproTreeChanged(
   return failure.treeFingerprint !== pass.treeFingerprint;
 }
 
+/** 通過證據在送出閘門時是否仍然對得上目前的工作區。 */
+type PassFreshness = "current" | "stale-pass" | "pass-overridden";
+
+/**
+ * 通過之後的新鮮度：同一條指令不能有更晚的驗證蓋過這筆通過，而且在 git repo 內
+ * 通過時的指紋必須就是目前的工作區指紋，否則等於拿舊的通過證據放行。
+ */
+function passFreshness(
+  evidence: readonly EvidenceReference[],
+  passIndex: number,
+  git: GitWorkspaceState | null,
+): PassFreshness {
+  const pass = evidence[passIndex]!;
+  if (evidence.slice(passIndex + 1).some((later) => sameVerificationCommand(pass, later))) {
+    return "pass-overridden";
+  }
+  if (git?.isGitRepo !== true) return "current";
+  if (typeof pass.treeFingerprint !== "string") return "stale-pass";
+  if (git.treeFingerprint === null || pass.treeFingerprint !== git.treeFingerprint) {
+    return "stale-pass";
+  }
+  return "current";
+}
+
 const REPRO_MESSAGES: Record<ReproGateReason, string> = {
   "missing-failing-evidence":
     "requireRepro 開啟：還沒有伺服器簽發的失敗證據（exitCode 非 0、非逾時）。",
   "no-matching-pass": "requireRepro 開啟：失敗證據之後沒有同一條指令通過的伺服器證據。",
   "unchanged-tree":
     "requireRepro 開啟：失敗與通過證據的工作區指紋相同，程式碼沒有被改過，不能算重現。",
+  "stale-pass":
+    "requireRepro 開啟：通過證據之後工作區又變動了，通過時的指紋已經不是目前的工作區。",
+  "pass-overridden":
+    "requireRepro 開啟：通過證據之後又跑了同一條指令的驗證，最後一筆不是通過。",
 };
 
 /**
@@ -649,6 +689,8 @@ export function reproEvidenceIssues(
   const failingCommands = new Set<string>();
   const passingCommands = new Set<string>();
   let sawUnchangedTree = false;
+  let sawStalePass = false;
+  let sawOverriddenPass = false;
 
   for (let index = 0; index < evidence.length; index++) {
     const failure = evidence[index]!;
@@ -661,17 +703,28 @@ export function reproEvidenceIssues(
       const passCommand = pass.command?.trim();
       if (passCommand) passingCommands.add(passCommand);
       if (!sameVerificationCommand(failure, pass)) continue;
-      if (reproTreeChanged(failure, pass, options.git)) return [];
-      sawUnchangedTree = true;
+      if (!reproTreeChanged(failure, pass, options.git)) {
+        sawUnchangedTree = true;
+        continue;
+      }
+      // 只有仍然對得上目前工作區的通過證據才能放行；其餘繼續找下一組。
+      const freshness = passFreshness(evidence, later, options.git);
+      if (freshness === "current") return [];
+      if (freshness === "pass-overridden") sawOverriddenPass = true;
+      else sawStalePass = true;
     }
   }
 
   const reason: ReproGateReason =
     failingCommands.size === 0
       ? "missing-failing-evidence"
-      : sawUnchangedTree
-        ? "unchanged-tree"
-        : "no-matching-pass";
+      : sawOverriddenPass
+        ? "pass-overridden"
+        : sawStalePass
+          ? "stale-pass"
+          : sawUnchangedTree
+            ? "unchanged-tree"
+            : "no-matching-pass";
 
   return [
     {
@@ -831,6 +884,7 @@ function contractEvidence(
     serverIssued: item.serverIssued,
     passed: item.exitCode === 0 && !item.timedOut,
     treeFingerprint: item.treeFingerprint,
+    cwd: item.cwd,
     runner: item.runner ?? null,
     script: item.script ?? null,
     args: item.args ?? null,
@@ -870,6 +924,7 @@ function evaluateContracts(input: ContractGateInput): ContractEvaluation | null 
           matched,
           contractEvidence(input.evidence),
           workspace.git.treeFingerprint,
+          { root: workspace.root ?? null },
         )
       : [];
 

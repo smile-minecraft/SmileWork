@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { realpathSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { withImmediateTransaction } from "../db/transaction.ts";
 import type { Actor } from "../domain/actor.ts";
 import type {
@@ -15,8 +15,10 @@ import type {
   WorkStatus,
   WorkType,
 } from "../domain/work.ts";
-import { newId, sha256Hex } from "../shared/hash.ts";
+import { gitLocationFor } from "../project/git.ts";
 import { SmileworkError } from "../shared/errors.ts";
+import { newId, sha256Hex } from "../shared/hash.ts";
+import { expandHome } from "../shared/paths.ts";
 import { fail, ok, type ToolResult } from "../shared/result.ts";
 import {
   parseStoredJson,
@@ -229,6 +231,12 @@ function fingerprintFromDetails(details: Record<string, unknown> | null): string
   return typeof details.treeFingerprint === "string" ? details.treeFingerprint : null;
 }
 
+/** details.cwd 是 verify_run 實際執行的目錄；舊證據沒有這個鍵時回 undefined。 */
+function cwdFromDetails(details: Record<string, unknown> | null): string | null | undefined {
+  if (!details || !("cwd" in details)) return undefined;
+  return typeof details.cwd === "string" ? details.cwd : null;
+}
+
 interface EvidenceVerificationFields {
   runner: string | null;
   script: string | null;
@@ -278,6 +286,7 @@ export function loadEvidenceReferences(
         exitCode: row.exitCode,
         timedOut: details?.timedOut === true,
         treeFingerprint: fingerprintFromDetails(details),
+        cwd: cwdFromDetails(details),
         command: row.command,
         ...verificationFieldsFromDetails(details),
         summary: row.summary,
@@ -297,13 +306,16 @@ export function captureWorkspaceSnapshot(
 ): WorkspaceSnapshot {
   const git = captureGitWorkspaceState(projectRoot);
   const contracts = loadVerificationContracts(projectRoot);
-  if (!git.isGitRepo) return { git, changes: null, changesError: null, contracts };
+  if (!git.isGitRepo) {
+    return { git, changes: null, changesError: null, contracts, root: projectRoot };
+  }
   try {
     return {
       git,
       changes: collectWorkspaceChanges(projectRoot, baseCommit),
       changesError: null,
       contracts,
+      root: projectRoot,
     };
   } catch (error) {
     return {
@@ -311,6 +323,7 @@ export function captureWorkspaceSnapshot(
       changes: null,
       changesError: error instanceof Error ? error.message : String(error),
       contracts,
+      root: projectRoot,
     };
   }
 }
@@ -331,22 +344,65 @@ function worktreeUnavailable(path: string): SmileworkError {
   );
 }
 
+function worktreeNotOwned(path: string, root: string, projectRoot: string): SmileworkError {
+  return new SmileworkError(
+    "INVALID_CWD",
+    `工作綁定的 worktree 不屬於本專案：${root}`,
+    `worktreePath 只能是本專案自己的 git worktree（同一個 repo 的 linked worktree，或位於專案根目錄 ${projectRoot} 之內）；用 work_update 改綁正確的 worktreePath，或設為 null 解除綁定。`,
+    { worktreePath: path, resolvedWorktree: root, projectRoot },
+  );
+}
+
+/** 綁定的路徑可能是相對路徑（以專案根目錄為基準）或 ~／~/…。 */
+function resolveWorkRootCandidate(bound: string, projectRoot: string): string {
+  if (bound === "~" || bound.startsWith("~/")) return expandHome(bound);
+  return isAbsolute(bound) ? resolve(bound) : resolve(projectRoot, bound);
+}
+
+/** realpath 後的路徑是否就是專案根目錄或位於其中。 */
+function isInsideRoot(projectRoot: string, target: string): boolean {
+  const rel = relative(projectRoot, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function canonicalRoot(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 /**
  * 決定驗證、送審與結案共同的目標根目錄。
  * 未綁定 worktree 時完全沿用呼叫端的專案根目錄；已綁定時一律以該 worktree 為根，
- * 路徑不存在（例如外接碟未掛載）就 fail-closed，不退回主 repo。
+ * 路徑不存在（例如外接碟未掛載）或根本不屬於本專案就 fail-closed，不退回主 repo。
+ * 相對路徑以專案根目錄為基準，~／~/… 展開成使用者家目錄。
  */
 export function resolveWorkRoot(options: WorkRootOptions): string {
   const bound = options.worktreePath?.trim();
   if (!bound) return options.projectRoot;
 
+  let root: string;
   try {
-    const root = realpathSync(resolve(bound));
+    root = realpathSync(resolveWorkRootCandidate(bound, options.projectRoot));
     if (!statSync(root).isDirectory()) throw new Error("not a directory");
-    return root;
   } catch {
     throw worktreeUnavailable(bound);
   }
+
+  // 綁定的目錄必須屬於本專案：同一個 git repo（含 linked worktree）才算數，
+  // 否則就能綁定任意外部目錄，讓驗證、送審與結案改在該目錄跑而繞過本專案的閘門。
+  const projectRoot = canonicalRoot(options.projectRoot);
+  const projectLocation = gitLocationFor(projectRoot);
+  const worktreeLocation = gitLocationFor(root);
+  if (projectLocation !== null && worktreeLocation !== null) {
+    if (projectLocation.commonDir === worktreeLocation.commonDir) return root;
+    throw worktreeNotOwned(bound, root, projectRoot);
+  }
+  // 其中一方不是 git repo 時無法比對 commonDir，只接受位於專案根目錄內的路徑。
+  if (isInsideRoot(projectRoot, root)) return root;
+  throw worktreeNotOwned(bound, root, projectRoot);
 }
 
 function loadBaseCommit(db: Database, projectId: string, workId: string): string | null {

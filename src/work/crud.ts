@@ -1684,7 +1684,9 @@ export function updateWork(
         let owner = input.owner === undefined ? current.owner : normalizeOwner(input.owner, actor);
         let ownerClaimed = false;
         if (input.owner === undefined && declaredActor && owner !== actor.name) {
-          const claiming = current.status === "open" && status === "in_progress";
+          // 轉入 in_progress 的人就是實際要動手的代理：open 的認領，或 blocked／review 的恢復，
+          // 都要接手 owner；已經 in_progress 的工作換手則需要明確的 takeover。
+          const claiming = status === "in_progress" && current.status !== "in_progress";
           const takingOver = current.status === "in_progress" && input.takeover === true;
           if (claiming || takingOver) {
             owner = actor.name;
@@ -1709,17 +1711,21 @@ export function updateWork(
             ? current.branchName
             : normalizeOptionalText(input.branchName);
 
-        // 租約屬於「這一輪進行中的這位 owner」。新一輪認領（轉入 in_progress）或換手時從頭設定，
-        // 沒帶 TTL／session 就清空，避免沿用前任或上一輪的過期租約；同一位 owner 帶 TTL 則是續期。
+        // 租約屬於「這一輪進行中的這位 owner」。新一輪認領（轉入 in_progress）、換手，或同一個
+        // owner 換了新的 workerSessionId 接手過期租約時都從頭設定，沒帶 TTL／session 就清空，
+        // 避免沿用前任或上一輪已經過期的租約；其餘授權的更新（原 owner、主代理代為續期、
+        // 帶 takeover／handoff 的接手）只要帶了 TTL 就重新計算到期時間，不會被靜默忽略。
         // 離開 in_progress 不清除租約欄位；所有租約查詢都以 status = 'in_progress' 過濾。
+        const sessionTakeover =
+          status === "in_progress" &&
+          workerSessionId !== null &&
+          workerSessionId !== current.workerSessionId &&
+          leaseExpired(current.leaseExpiresAt, requestTime);
         const leaseRoundStarts =
           status === "in_progress" &&
-          (current.status !== "in_progress" || owner !== current.owner);
+          (current.status !== "in_progress" || owner !== current.owner || sessionTakeover);
         const renewingLease =
-          !leaseRoundStarts &&
-          status === "in_progress" &&
-          owner === actor.name &&
-          leaseTtlSeconds !== null;
+          !leaseRoundStarts && status === "in_progress" && leaseTtlSeconds !== null;
         const freshLease =
           leaseTtlSeconds === null
             ? null

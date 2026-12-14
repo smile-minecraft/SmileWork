@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expectFail, expectOk, withWorkTools, type WorkTestContext } from "./helpers.ts";
 
 function git(cwd: string, args: string[]): void {
@@ -22,6 +22,12 @@ function writeScript(context: WorkTestContext, name: string, body: string): void
   const path = join(context.projectPath, "scripts", `${name}.sh`);
   writeFileSync(path, `#!/bin/sh\n${body}\n`, "utf8");
   chmodSync(path, 0o755);
+}
+
+function writeProjectFile(context: WorkTestContext, path: string, content: string): void {
+  const absolute = join(context.projectPath, path);
+  mkdirSync(dirname(absolute), { recursive: true });
+  writeFileSync(absolute, content, "utf8");
 }
 
 function commitAll(context: WorkTestContext, message: string): void {
@@ -310,6 +316,84 @@ describe("Red-Green 驗證鏈", () => {
       expect(work.requireRepro).toBe(false);
       const started = await claim(context, work);
       await verify(context, work.id);
+
+      expectOk(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: started.version,
+          status: "review",
+        }),
+      );
+    });
+  });
+
+  test("通過之後又改動程式碼時，舊的通過證據不能放行送審", async () => {
+    await withWorkTools(async (context) => {
+      writeScript(context, "verify", "exit 1");
+      const work = await createWork(context, { workType: "bugfix" });
+      const started = await claim(context, work);
+
+      const failed = await verify(context, work.id);
+      expect(failed.passed).toBe(false);
+
+      writeScript(context, "verify", "exit 0");
+      const passed = await verify(context, work.id);
+      expect(passed.passed).toBe(true);
+
+      writeProjectFile(context, "src/app.ts", "export const value = 1;\n");
+      requireReproFailure(
+        expectFail(
+          await context.call("work_update", {
+            id: work.id,
+            expectedVersion: started.version,
+            status: "review",
+          }),
+        ),
+      );
+
+      // 在新的工作區指紋上重新通過後才放行。
+      const reverified = await verify(context, work.id);
+      expect(reverified.passed).toBe(true);
+      expect(reverified.evidence.treeFingerprint).not.toBe(passed.evidence.treeFingerprint);
+
+      expectOk(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: started.version,
+          status: "review",
+        }),
+      );
+    });
+  });
+
+  test("通過之後又跑出同一指令的失敗驗證時，舊的通過證據不能放行送審", async () => {
+    await withWorkTools(async (context) => {
+      writeScript(context, "verify", "exit 1");
+      const work = await createWork(context, { workType: "bugfix" });
+      const started = await claim(context, work);
+      await verify(context, work.id);
+
+      writeScript(context, "verify", "exit 0");
+      const passed = await verify(context, work.id);
+      expect(passed.passed).toBe(true);
+
+      writeScript(context, "verify", "exit 1");
+      const regressed = await verify(context, work.id);
+      expect(regressed.passed).toBe(false);
+
+      requireReproFailure(
+        expectFail(
+          await context.call("work_update", {
+            id: work.id,
+            expectedVersion: started.version,
+            status: "review",
+          }),
+        ),
+      );
+
+      writeScript(context, "verify", "exit 0");
+      const fixed = await verify(context, work.id);
+      expect(fixed.passed).toBe(true);
 
       expectOk(
         await context.call("work_update", {

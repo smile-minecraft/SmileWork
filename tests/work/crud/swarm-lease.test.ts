@@ -2,8 +2,13 @@ import { describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { openDatabase } from "../../../src/db/index.ts";
+import { toolByName } from "../../../src/mcp/registry.ts";
+import { runTool } from "../../../src/mcp/result.ts";
+import type { ToolResult } from "../../../src/shared/result.ts";
 import { readGitHead } from "../../../src/verify/git-state.ts";
-import { createGitRepo } from "../../helpers/git.ts";
+import { createGitWorktree } from "../../helpers/git.ts";
+import { withTempDir, withTempHome } from "../../helpers/temp.ts";
 import { expectFail, expectOk, withWorkTools, type WorkTestContext } from "./helpers.ts";
 
 interface LeaseRow {
@@ -73,9 +78,13 @@ function git(cwd: string, args: readonly string[]): void {
   }
 }
 
-/** 在暫存目錄建一個獨立 repo，當作工作綁定的 worktree。 */
+/** 在專案 repo 上建立 linked worktree，當作工作綁定的 worktree。 */
 async function createBoundRepo(context: WorkTestContext, name: string): Promise<string> {
-  return createGitRepo(join(context.home, "..", "worktrees", name));
+  return createGitWorktree(
+    context.projectPath,
+    join(context.home, "..", "worktrees", name),
+    `feat/${name}`,
+  );
 }
 
 /** 建立工作並在認領時綁定 worktree。 */
@@ -481,27 +490,67 @@ describe("worktree 綁定時的送審與結案閘門", () => {
     });
   });
 
-  test("非 git 目錄結案時 completed_commit 維持 NULL", async () => {
-    await withWorkTools(async (context) => {
-      const plain = join(context.home, "..", "plain-worktree");
-      writeVerifyScript(plain, 0);
-      const work = await startBoundWork(context, plain, { risk: "low", acceptance: ["純目錄"] });
+  test("非 git 專案結案時 completed_commit 維持 NULL", async () => {
+    await withTempHome("work-plain", async (home) => {
+      await withTempDir("work-plain-root", async (plain) => {
+        writeVerifyScript(plain, 0);
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          SMILEWORK_HOME: home,
+          SMILEWORK_PROJECT: plain,
+          SMILEWORK_ACTOR: "build",
+          SMILEWORK_MODEL: "test-model",
+        };
+        const call = async (name: string, input: Record<string, unknown>) => {
+          const tool = toolByName(name);
+          if (!tool) throw new Error(`registry 找不到工具：${name}`);
+          const result = await runTool(tool, input, { env });
+          const block = result.content[0];
+          if (block?.type !== "text") throw new Error(`工具 ${name} 沒有回傳文字內容。`);
+          return JSON.parse(block.text) as ToolResult;
+        };
 
-      const verified = expectOk(
-        await context.call("verify_run", { workId: work.id, runner: "script", script: "verify" }),
-      ).data;
-      expect(verified.gitHead).toBeNull();
-      const evidenceId = (verified.evidence as { evidenceId: string }).evidenceId;
+        const work = expectOk(await call("work_create", { title: "純目錄", risk: "low", acceptance: ["純目錄"] }))
+          .data.work;
+        const started = expectOk(
+          await call("work_update", {
+            id: work.id,
+            expectedVersion: 1,
+            status: "in_progress",
+            worktreePath: plain,
+          }),
+        ).data.work;
+        const verified = expectOk(await call("verify_run", { workId: work.id, runner: "script", script: "verify" }))
+          .data;
+        expect(verified.gitHead).toBeNull();
 
-      const completed = expectOk(
-        await context.call("work_complete", {
-          id: work.id,
-          expectedVersion: work.version,
-          acceptance: [{ criterion: "純目錄", met: true, evidenceIds: [evidenceId] }],
-        }),
-      ).data;
-      expect(completed).toMatchObject({ status: "done", completedCommit: null });
-      expect(readLeaseRow(context.openDb, work.id).completed_commit).toBeNull();
+        const completed = expectOk(
+          await call("work_complete", {
+            id: work.id,
+            expectedVersion: started.version,
+            acceptance: [
+              {
+                criterion: "純目錄",
+                met: true,
+                evidenceIds: [(verified.evidence as { evidenceId: string }).evidenceId],
+              },
+            ],
+          }),
+        ).data;
+        expect(completed).toMatchObject({ status: "done", completedCommit: null });
+
+        const db = openDatabase({ home });
+        try {
+          const row = db
+            .query<{ completed_commit: string | null }, [string]>(
+              "SELECT completed_commit FROM work_items WHERE work_id = ?",
+            )
+            .get(work.id);
+          expect(row?.completed_commit).toBeNull();
+        } finally {
+          db.close();
+        }
+      });
     });
   });
 
