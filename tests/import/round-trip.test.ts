@@ -2,9 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { openDatabase } from "../../src/db/index.ts";
 import { exportCurrent } from "../../src/export/current/index.ts";
 import { importPackage } from "../../src/import/index.ts";
+import {
+  createKnowledgeEntry,
+  findKnowledgeEntry,
+  readKnowledgeVersion,
+} from "../../src/knowledge/store.ts";
 import { validatePackage } from "../export-format/helpers/package.ts";
+import { insertTestProject } from "../helpers/db.ts";
 import { withTempHome } from "../helpers/temp.ts";
 import {
   FIXED_CREATED_AT,
@@ -79,5 +86,57 @@ describe("匯出目前資料庫", () => {
     } finally {
       fixture.cleanup();
     }
+  });
+
+  test("原生建立的知識快照匯出後匯入另一個 home 仍讀得到相同內容", async () => {
+    const body = "# 原生知識\n\n匯出、匯入後內容必須一致。\n";
+    await withTempHome("native-knowledge-roundtrip", async (sourceHome, sourceRoot) => {
+      const db = openDatabase({ home: sourceHome });
+      try {
+        insertTestProject(db, "native-project");
+        createKnowledgeEntry(
+          db,
+          {
+            knowledgeId: "native-roundtrip",
+            layer: "project",
+            projectId: "native-project",
+            kind: "memory",
+            type: "decision",
+            title: "往返知識",
+            description: "原生快照往返",
+            content: body,
+            actor: "build",
+          },
+          { env: { ...process.env, SMILEWORK_HOME: sourceHome } },
+        );
+      } finally {
+        db.close();
+      }
+
+      const exported = exportCurrent({
+        outDir: join(sourceRoot, "export"),
+        home: sourceHome,
+        createdAt: FIXED_CREATED_AT,
+        projectId: "native-project",
+      });
+      expect(readJsonLines(join(exported.outDir, "knowledge", "index.jsonl"))).toHaveLength(1);
+
+      await withTempHome("native-knowledge-roundtrip-target", async (targetHome) => {
+        importPackage({ packageDir: exported.outDir, home: targetHome });
+
+        const targetDb = openDatabase({ home: targetHome });
+        try {
+          const entry = findKnowledgeEntry(targetDb, "native-roundtrip", "project", "native-project");
+          expect(entry).not.toBeNull();
+          const version = readKnowledgeVersion(targetDb, entry!.id, 1, {
+            env: { ...process.env, SMILEWORK_HOME: targetHome },
+            recordUsage: false,
+          });
+          expect(version.content).toBe(body);
+        } finally {
+          targetDb.close();
+        }
+      });
+    });
   });
 });

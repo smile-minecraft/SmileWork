@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KnowledgeEntry, KnowledgeVersion } from "../../../src/domain/knowledge.ts";
+import { findRelevantKnowledge } from "../../../src/knowledge/relevant.ts";
 import { createKnowledgeEntry, findKnowledgeEntry, readKnowledgeVersion } from "../../../src/knowledge/store.ts";
 import { registerProject } from "../../../src/project/registry.ts";
 import { resolveProject } from "../../../src/project/resolve.ts";
@@ -444,6 +445,42 @@ describe("knowledge_promote", () => {
         findKnowledgeEntry(db, "secret-promote", "global", null),
       );
       expect(globalEntry).toBeNull();
+    });
+  });
+
+  test("升級決策知識時保留 scopePaths，work_get 自動關聯仍命中", async () => {
+    await withKnowledgeWriteFixture(async (fixture) => {
+      const scopePaths = ["src/knowledge/versions.ts"];
+      dataOf<WriteData>(
+        await callTool(
+          knowledgeWrite,
+          {
+            kind: "memory",
+            layer: "project",
+            knowledgeId: "promote-scoped",
+            type: "decision",
+            title: "升級保留 scopePaths",
+            description: "升級後 scopePaths 不能掉",
+            scopePaths,
+            content: "# 決策\n\n升級到全域後仍要對得上 scopePaths。\n",
+          },
+          fixture,
+        ),
+      );
+
+      const promoted = dataOf<PromoteData>(
+        await callTool(knowledgePromote, { knowledgeId: "promote-scoped" }, fixture),
+      );
+      expect(promoted.global.entry.scopePaths).toEqual(scopePaths);
+
+      const state = withDatabase(fixture, (db) => ({
+        stored: findKnowledgeEntry(db, "promote-scoped", "global", null)?.scopePaths,
+        related: findRelevantKnowledge(db, fixture.project.projectId, scopePaths).map(
+          (entry) => entry.knowledgeId,
+        ),
+      }));
+      expect(state.stored).toEqual(scopePaths);
+      expect(state.related).toContain("promote-scoped");
     });
   });
 

@@ -213,21 +213,25 @@ function safeSegment(value: string): string {
   return safe === "" ? sha256Hex(value).slice(0, 16) : safe;
 }
 
-function knowledgeSnapshotPath(
-  home: string,
+const KNOWLEDGE_STORE_DIR = "knowledge-store";
+
+/** 原生知識快照以 <SMILEWORK_HOME>/knowledge-store 為根，DB 只存相對路徑（與 knowledge_write 一致）。 */
+function knowledgeSnapshotRelativePath(
   projectId: string,
   entry: KnowledgeInput,
   version: number,
 ): string {
   const layerRoot = entry.record.layer === "global" ? "global" : safeSegment(projectId);
   return join(
-    home,
-    "knowledge-store",
     entry.record.layer,
     layerRoot,
     entry.record.knowledgeId,
     `v${version}.md`,
   );
+}
+
+function knowledgeStoreRoot(home: string): string {
+  return join(home, KNOWLEDGE_STORE_DIR);
 }
 
 function prepareRaw(
@@ -320,9 +324,11 @@ function prepareKnowledge(
   warnings: WarningCollector,
 ): Map<string, { path: string; sha256: string; bytes: number }> {
   const prepared = new Map<string, { path: string; sha256: string; bytes: number }>();
+  const storeRoot = knowledgeStoreRoot(home);
   for (const entry of contents.knowledge) {
     for (const version of entry.versions) {
-      const absolute = knowledgeSnapshotPath(home, projectId, entry, version.version);
+      const relativePath = knowledgeSnapshotRelativePath(projectId, entry, version.version);
+      const absolute = join(storeRoot, relativePath);
       const bytes = Buffer.from(version.body, "utf8");
       const sha = sha256Bytes(bytes);
       if (existsSync(absolute)) {
@@ -339,7 +345,7 @@ function prepareKnowledge(
         writeFileAtomic(absolute, bytes);
       }
       prepared.set(`${entry.record.knowledgeId}\u0000${version.version}`, {
-        path: absolute,
+        path: relativePath,
         sha256: sha,
         bytes: bytes.byteLength,
       });
@@ -539,8 +545,8 @@ function insertKnowledge(
   const record = entry.record;
   const projectScope = record.layer === "global" ? null : projectId;
   const existing = db
-    .query<{ id: number }, [string, string, string | null]>(
-      `SELECT id FROM knowledge_entries
+    .query<{ id: number; current_version: number }, [string, string, string | null]>(
+      `SELECT id, current_version FROM knowledge_entries
         WHERE knowledge_id = ? AND layer = ? AND COALESCE(project_id, '') = COALESCE(?, '')`,
     )
     .get(targetKnowledgeId, record.layer, projectScope);
@@ -620,13 +626,14 @@ function insertKnowledge(
     );
     insertedVersions += 1;
   }
-  if (!insertedEntry) {
+  if (!insertedEntry && existing !== null) {
     const currentExists = db
       .query<{ present: number }, [number | bigint, number]>(
         "SELECT 1 AS present FROM knowledge_versions WHERE entry_id = ? AND version = ?",
       )
       .get(entryId, record.currentVersion);
-    if (currentExists !== null) {
+    // 匯入包的版本可能比本機舊，current_version 只能前進，不能倒退回舊版。
+    if (currentExists !== null && record.currentVersion > existing.current_version) {
       db.query("UPDATE knowledge_entries SET current_version = ? WHERE id = ?").run(
         record.currentVersion,
         entryId,

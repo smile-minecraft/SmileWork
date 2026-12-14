@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { setKnowledgeEntryStatus } from "../../../src/knowledge/store.ts";
 import { listKnowledgeVersions } from "../../../src/knowledge/versions.ts";
 import { tool as knowledgeRevert } from "../../../src/tools/knowledge/revert.ts";
 import {
@@ -8,6 +9,7 @@ import {
   callTool,
   dataOf,
   failureOf,
+  materializeEntry,
   readVersionContent,
   seedKnowledge,
   withDatabase,
@@ -141,6 +143,43 @@ describe("knowledge_revert", () => {
           ),
         ).code,
       ).toBe("KNOWLEDGE_VERSION_NOT_FOUND");
+    });
+  });
+
+  test("retired 的知識不能還原，且不建立新版本、不復活落地檔", async () => {
+    await withKnowledgeFixture(async (fixture) => {
+      const entry = seedKnowledge(fixture, {
+        knowledgeId: "k-revert-retired",
+        layer: "global",
+        content: originalContent,
+        reason: "初始版本",
+      });
+      materializeEntry(fixture, entry, originalContent);
+      const landed = join(fixture.home, "memory", "topics", "k-revert-retired.md");
+      expect(existsSync(landed)).toBe(true);
+
+      withDatabase(fixture, (db) => {
+        setKnowledgeEntryStatus(db, entry.id, {
+          status: "retired",
+          actor: "build",
+          actorModel: "test-model",
+        });
+      });
+      rmSync(landed, { force: true });
+
+      const failure = failureOf(
+        await callTool(
+          knowledgeRevert,
+          { knowledgeId: "k-revert-retired", layer: "global", version: 1 },
+          fixture,
+        ),
+      );
+      expect(failure.code).toBe("KNOWLEDGE_RETIRED");
+      expect(failure.message).toContain("退役");
+
+      const versions = withDatabase(fixture, (db) => listKnowledgeVersions(db, entry.id));
+      expect(versions.map((version) => version.version)).toEqual([1]);
+      expect(existsSync(landed)).toBe(false);
     });
   });
 });

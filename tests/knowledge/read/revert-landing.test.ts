@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { findKnowledgeEntry } from "../../../src/knowledge/store.ts";
+import { findKnowledgeEntry, setKnowledgeEntryStatus } from "../../../src/knowledge/store.ts";
 import { listKnowledgeVersions } from "../../../src/knowledge/versions.ts";
 import { tool as knowledgeRead } from "../../../src/tools/knowledge/read.ts";
 import { tool as knowledgeRevert } from "../../../src/tools/knowledge/revert.ts";
@@ -368,6 +368,41 @@ describe("knowledge_revert 同步落地檔", () => {
       } finally {
         chmodSync(topicsDirectory, 0o755);
       }
+    });
+  });
+
+  test("退役的技能不能還原，skill 落地檔不會在 worktree 復活", async () => {
+    await withKnowledgeFixture(async (fixture) => {
+      const entry = createSkill(fixture, skillV1, "# Guide v1\n");
+      const root = skillRoot(fixture);
+      expect(existsSync(join(root, "SKILL.md"))).toBe(true);
+
+      withDatabase(fixture, (db) => {
+        setKnowledgeEntryStatus(db, entry.id, {
+          status: "retired",
+          actor: "build",
+          actorModel: "test-model",
+        });
+      });
+      rmSync(root, { recursive: true, force: true });
+      expect(existsSync(root)).toBe(false);
+
+      const failure = failureOf(
+        await callTool(
+          knowledgeRevert,
+          { knowledgeId: "landing-skill", version: 1, reason: "退役後不應還原" },
+          fixture,
+        ),
+      );
+      expect(failure.code).toBe("KNOWLEDGE_RETIRED");
+
+      expect(existsSync(root)).toBe(false);
+      const versions = withDatabase(fixture, (db) => listKnowledgeVersions(db, entry.id));
+      expect(versions.map((version) => version.version)).toEqual([1]);
+      const stored = withDatabase(fixture, (db) =>
+        findKnowledgeEntry(db, "landing-skill", "project", fixture.project.projectId),
+      );
+      expect(stored?.status).toBe("retired");
     });
   });
 });
