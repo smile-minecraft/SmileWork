@@ -195,7 +195,9 @@ async function withInProcessEnvironment<T>(
 }
 
 /** 命令會把 JSON 或用法寫到 stdout；測試期間截下來，才不會污染其他測試的輸出。 */
-function captureStdout(run: () => number): { exitCode: number; stdout: string } {
+async function captureStdout(
+  run: () => number | Promise<number>,
+): Promise<{ exitCode: number; stdout: string }> {
   const originalWrite = process.stdout.write;
   let stdout = "";
   process.stdout.write = ((chunk: string | Uint8Array): boolean => {
@@ -203,7 +205,7 @@ function captureStdout(run: () => number): { exitCode: number; stdout: string } 
     return true;
   }) as typeof process.stdout.write;
   try {
-    return { exitCode: run(), stdout };
+    return { exitCode: await run(), stdout };
   } finally {
     process.stdout.write = originalWrite;
   }
@@ -213,7 +215,7 @@ describe("usage 參數解析邊界", () => {
   test("布林旗標不會吃掉後面的子命令", async () => {
     await withInProcessEnvironment("cli-usage-bool-flag", async (context) => {
       // --json 後面的 record 是子命令，不該被當成 --json 的值。
-      const result = captureStdout(() =>
+      const result = await captureStdout(() =>
         usageCommand.run(["--json", "record", "--action", "skill_read"]),
       );
       expect(result.exitCode).toBe(0);
@@ -232,7 +234,7 @@ describe("usage 參數解析邊界", () => {
         ["record", "--action", "skill_read", "--query", "-h"],
         ["record", "--action", "skill_read", "--query=--help"],
       ]) {
-        const result = captureStdout(() => usageCommand.run(args));
+        const result = await captureStdout(() => usageCommand.run(args));
         expect(result.exitCode).toBe(0);
         expect(result.stdout).not.toContain("用法：smilework usage");
       }
@@ -260,7 +262,7 @@ describe("usage 參數解析邊界", () => {
   test("usage --help 與 -h 仍會印出用法", async () => {
     await withInProcessEnvironment("cli-usage-help", async (context) => {
       for (const flag of ["--help", "-h"]) {
-        const result = captureStdout(() => usageCommand.run([flag]));
+        const result = await captureStdout(() => usageCommand.run([flag]));
         expect(result.exitCode).toBe(0);
         expect(result.stdout).toContain("用法：smilework usage");
       }

@@ -941,7 +941,9 @@ async function withInProcessEnvironment<T>(
 }
 
 /** 命令會把 JSON 或用法寫到 stdout；測試期間截下來，才不會污染其他測試的輸出。 */
-function captureStdout(run: () => number): { exitCode: number; stdout: string } {
+async function captureStdout(
+  run: () => number | Promise<number>,
+): Promise<{ exitCode: number; stdout: string }> {
   const originalWrite = process.stdout.write;
   let stdout = "";
   process.stdout.write = ((chunk: string | Uint8Array): boolean => {
@@ -949,7 +951,7 @@ function captureStdout(run: () => number): { exitCode: number; stdout: string } 
     return true;
   }) as typeof process.stdout.write;
   try {
-    return { exitCode: run(), stdout };
+    return { exitCode: await run(), stdout };
   } finally {
     process.stdout.write = originalWrite;
   }
@@ -960,7 +962,7 @@ describe("hooks 參數解析邊界", () => {
     await withInProcessEnvironment("cli-hooks-bool-flag", async (context) => {
       const repo = await createRepo(join(context.root, "repo"));
       // --json 後面的 status 是子命令，不該被當成 --json 的值。
-      const result = captureStdout(() =>
+      const result = await captureStdout(() =>
         hooksCommand.run(["--json", "status", "--project", repo]),
       );
       expect(result.exitCode).toBe(0);
@@ -970,7 +972,7 @@ describe("hooks 參數解析邊界", () => {
 
   test("--project 的值剛好是 -h 時走錯誤處理，不會被當成求助", async () => {
     await withInProcessEnvironment("cli-hooks-dash-h-value", async () => {
-      const result = captureStdout(() => hooksCommand.run(["status", "--project", "-h"]));
+      const result = await captureStdout(() => hooksCommand.run(["status", "--project", "-h"]));
       expect(result.exitCode).toBe(1);
       expect(result.stdout).not.toContain("用法：smilework hooks");
     });
@@ -979,7 +981,7 @@ describe("hooks 參數解析邊界", () => {
   test("hooks --help 與 -h 仍會印出用法", async () => {
     await withInProcessEnvironment("cli-hooks-help", async () => {
       for (const flag of ["--help", "-h"]) {
-        const result = captureStdout(() => hooksCommand.run([flag]));
+        const result = await captureStdout(() => hooksCommand.run([flag]));
         expect(result.exitCode).toBe(0);
         expect(result.stdout).toContain("用法：smilework hooks");
       }
