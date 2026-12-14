@@ -225,3 +225,407 @@ export function assertLinkTarget(linkPath: string, targetPath: string, roots: Gu
 
   assertSingleRoot(targetPath, roots.globalSkills, "link 目標");
 }
+
+/* ------------------------------------------------------------------ *
+ * scopePaths 交集判定
+ *
+ * scopePaths 允許三種寫法：具體檔案、資料夾與 glob。判斷兩組 scopePaths 是否
+ * 可能改到同一棵子樹時，單純的字串前綴會同時漏報（glob 對資料夾、glob 對 glob）
+ * 與誤報（src/work*.ts 對 src/work）。這裡把 pattern 轉成 NFA，再用產品自動機
+ * 判斷兩個語言是否有交集：pattern 本身與它底下的所有路徑都算在語言內。
+ * ------------------------------------------------------------------ */
+
+type CharRange = readonly [number, number];
+
+const ANY_CHAR: readonly CharRange[] = [[0, 0x10ffff]];
+/** 單一區段內的任意字元：排除路徑分隔字元 `/`。 */
+const SEGMENT_CHAR: readonly CharRange[] = [
+  [0, 0x2e],
+  [0x30, 0x10ffff],
+];
+const SLASH_CHAR: readonly CharRange[] = [[0x2f, 0x2f]];
+const SCOPE_GLOB_MAGIC = /[*?[\]{}]/;
+const MAX_PRODUCT_STATES = 50_000;
+const MAX_OVERLAP_CACHE = 2_048;
+
+interface ScopeEdge {
+  ranges: readonly CharRange[];
+  to: number;
+}
+
+interface ScopeNfaNode {
+  eps: number[];
+  edges: ScopeEdge[];
+}
+
+interface ScopeNfa {
+  nodes: ScopeNfaNode[];
+  start: number;
+  accept: number;
+}
+
+interface ScopeFragment {
+  start: number;
+  end: number;
+}
+
+interface ScopeGlobCursor {
+  index: number;
+}
+
+/** scopePath glob 的 Thompson NFA 建構器；語法不合法時由 parser 回 null 退回保守比較。 */
+class ScopeNfaBuilder {
+  readonly nodes: ScopeNfaNode[] = [];
+
+  state(): number {
+    this.nodes.push({ eps: [], edges: [] });
+    return this.nodes.length - 1;
+  }
+
+  epsilon(from: number, to: number): void {
+    this.nodes[from]!.eps.push(to);
+  }
+
+  edge(from: number, to: number, ranges: readonly CharRange[]): void {
+    this.nodes[from]!.edges.push({ ranges, to });
+  }
+}
+
+function literalFragment(builder: ScopeNfaBuilder, char: string): ScopeFragment {
+  const start = builder.state();
+  const end = builder.state();
+  const code = char.codePointAt(0) ?? 0;
+  builder.edge(start, end, [[code, code]]);
+  return { start, end };
+}
+
+function singleCharFragment(builder: ScopeNfaBuilder, ranges: readonly CharRange[]): ScopeFragment {
+  const start = builder.state();
+  const end = builder.state();
+  builder.edge(start, end, ranges);
+  return { start, end };
+}
+
+function starFragment(builder: ScopeNfaBuilder, ranges: readonly CharRange[]): ScopeFragment {
+  const start = builder.state();
+  const end = builder.state();
+  const loop = builder.state();
+  builder.epsilon(start, end);
+  builder.edge(start, loop, ranges);
+  builder.edge(loop, loop, ranges);
+  builder.epsilon(loop, end);
+  return { start, end };
+}
+
+/** 目錄前置通配（`**` 加斜線）：可為零層的目錄前綴。 */
+function optionalSegmentsFragment(builder: ScopeNfaBuilder): ScopeFragment {
+  const start = builder.state();
+  const end = builder.state();
+  const consumed = builder.state();
+  builder.epsilon(start, end);
+  builder.edge(start, consumed, ANY_CHAR);
+  builder.edge(consumed, consumed, ANY_CHAR);
+  builder.edge(consumed, end, SLASH_CHAR);
+  return { start, end };
+}
+
+function mergeRanges(ranges: readonly CharRange[]): CharRange[] {
+  const sorted = [...ranges].sort((left, right) => left[0] - right[0] || left[1] - right[1]);
+  const merged: CharRange[] = [];
+  for (const range of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && range[0] <= last[1] + 1) {
+      merged[merged.length - 1] = [last[0], Math.max(last[1], range[1])];
+      continue;
+    }
+    merged.push(range);
+  }
+  return merged;
+}
+
+function complementRanges(ranges: readonly CharRange[]): CharRange[] {
+  const merged = mergeRanges(ranges);
+  const complement: CharRange[] = [];
+  let cursor = 0;
+  for (const [lo, hi] of merged) {
+    if (lo > cursor) complement.push([cursor, lo - 1]);
+    cursor = Math.max(cursor, hi + 1);
+  }
+  if (cursor <= 0x10ffff) complement.push([cursor, 0x10ffff]);
+  return complement;
+}
+
+function intersectRanges(left: readonly CharRange[], right: readonly CharRange[]): CharRange[] {
+  const result: CharRange[] = [];
+  for (const [alo, ahi] of left) {
+    for (const [blo, bhi] of right) {
+      const lo = Math.max(alo, blo);
+      const hi = Math.min(ahi, bhi);
+      if (lo <= hi) result.push([lo, hi]);
+    }
+  }
+  return result;
+}
+
+/** 解析 `[...]` 字元類別；支援 `!`／`^` 反向、`a-z` 區間與反斜線跳脫。 */
+function characterClassFragment(
+  builder: ScopeNfaBuilder,
+  glob: string,
+  cursor: ScopeGlobCursor,
+): ScopeFragment | null {
+  let index = cursor.index + 1;
+  let negated = false;
+  if (glob.charAt(index) === "!" || glob.charAt(index) === "^") {
+    negated = true;
+    index += 1;
+  }
+  const ranges: CharRange[] = [];
+  let closed = false;
+  let first = true;
+  while (index < glob.length) {
+    const char = glob.charAt(index);
+    if (char === "]" && !first) {
+      index += 1;
+      closed = true;
+      break;
+    }
+    first = false;
+    let literal = char;
+    if (char === "\\") {
+      const escaped = glob.charAt(index + 1);
+      if (escaped === "") return null;
+      literal = escaped;
+      index += 2;
+    } else {
+      index += 1;
+    }
+    const next = glob.charAt(index);
+    if (next === "-" && index + 1 < glob.length && glob.charAt(index + 1) !== "]") {
+      let end = glob.charAt(index + 1);
+      index += 2;
+      if (end === "\\") {
+        end = glob.charAt(index);
+        if (end === "") return null;
+        index += 1;
+      }
+      const from = literal.codePointAt(0) ?? 0;
+      const to = end.codePointAt(0) ?? 0;
+      ranges.push(from <= to ? [from, to] : [to, from]);
+      continue;
+    }
+    const code = literal.codePointAt(0) ?? 0;
+    ranges.push([code, code]);
+  }
+  if (!closed) return null;
+  cursor.index = index;
+  const wanted = negated ? intersectRanges(complementRanges(ranges), SEGMENT_CHAR) : ranges;
+  return singleCharFragment(builder, wanted);
+}
+
+/** 解析 `{a,b}` 分組；巢狀分組由 parseScopeSequence 遞迴處理。 */
+function groupFragment(
+  builder: ScopeNfaBuilder,
+  glob: string,
+  cursor: ScopeGlobCursor,
+): ScopeFragment | null {
+  const start = builder.state();
+  const end = builder.state();
+  cursor.index += 1;
+  for (;;) {
+    const alternative = parseScopeSequence(builder, glob, cursor, ",}");
+    if (alternative === null) return null;
+    builder.epsilon(start, alternative.start);
+    builder.epsilon(alternative.end, end);
+    const char = glob.charAt(cursor.index);
+    if (char === ",") {
+      cursor.index += 1;
+      continue;
+    }
+    if (char !== "}") return null;
+    cursor.index += 1;
+    return { start, end };
+  }
+}
+
+function parseScopeAtom(
+  builder: ScopeNfaBuilder,
+  glob: string,
+  cursor: ScopeGlobCursor,
+): ScopeFragment | null {
+  const char = glob.charAt(cursor.index);
+  if (char === "*") {
+    if (glob.charAt(cursor.index + 1) === "*") {
+      cursor.index += 2;
+      if (glob.charAt(cursor.index) === "/") {
+        cursor.index += 1;
+        return optionalSegmentsFragment(builder);
+      }
+      return starFragment(builder, ANY_CHAR);
+    }
+    cursor.index += 1;
+    return starFragment(builder, SEGMENT_CHAR);
+  }
+  if (char === "?") {
+    cursor.index += 1;
+    return singleCharFragment(builder, SEGMENT_CHAR);
+  }
+  if (char === "[") return characterClassFragment(builder, glob, cursor);
+  if (char === "{") return groupFragment(builder, glob, cursor);
+  if (char === "\\") {
+    const escaped = glob.charAt(cursor.index + 1);
+    if (escaped === "") return null;
+    cursor.index += 2;
+    return literalFragment(builder, escaped);
+  }
+  cursor.index += 1;
+  return literalFragment(builder, char);
+}
+
+function parseScopeSequence(
+  builder: ScopeNfaBuilder,
+  glob: string,
+  cursor: ScopeGlobCursor,
+  stopChars: string,
+): ScopeFragment | null {
+  const start = builder.state();
+  let end = start;
+  for (;;) {
+    const char = glob.charAt(cursor.index);
+    if (char === "" || stopChars.includes(char)) break;
+    const atom = parseScopeAtom(builder, glob, cursor);
+    if (atom === null) return null;
+    builder.epsilon(end, atom.start);
+    end = atom.end;
+  }
+  return { start, end };
+}
+
+/**
+ * 把正規化後的 scopePath 轉成 NFA；語言是「pattern 命中的路徑」加上
+ * 「這些路徑底下的所有路徑」，也就是這個 scopePath 涵蓋的整棵子樹。
+ */
+function buildScopePatternNfa(pattern: string): ScopeNfa | null {
+  const builder = new ScopeNfaBuilder();
+  const cursor: ScopeGlobCursor = { index: 0 };
+  const body = parseScopeSequence(builder, pattern, cursor, "");
+  if (body === null || cursor.index !== pattern.length) return null;
+
+  const accept = builder.state();
+  builder.epsilon(body.end, accept);
+  const subtree = builder.state();
+  builder.edge(body.end, subtree, SLASH_CHAR);
+  builder.epsilon(subtree, accept);
+  const rest = builder.state();
+  builder.epsilon(subtree, rest);
+  builder.edge(rest, rest, ANY_CHAR);
+  builder.epsilon(rest, accept);
+  return { nodes: builder.nodes, start: body.start, accept };
+}
+
+function epsilonClosure(nfa: ScopeNfa, state: number): number[] {
+  const seen = new Set<number>([state]);
+  const stack = [state];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const next of nfa.nodes[current]!.eps) {
+      if (seen.has(next)) continue;
+      seen.add(next);
+      stack.push(next);
+    }
+  }
+  return [...seen];
+}
+
+/** 兩個 NFA 的語言是否有交集：在產品自動機上搜尋同時被接受的狀態。 */
+function scopeNfasIntersect(left: ScopeNfa, right: ScopeNfa): boolean {
+  const leftClosures = new Map<number, number[]>();
+  const rightClosures = new Map<number, number[]>();
+  const closureOf = (nfa: ScopeNfa, cache: Map<number, number[]>, state: number): number[] => {
+    const cached = cache.get(state);
+    if (cached) return cached;
+    const computed = epsilonClosure(nfa, state);
+    cache.set(state, computed);
+    return computed;
+  };
+
+  const visited = new Set<string>([`${left.start},${right.start}`]);
+  const queue: Array<[number, number]> = [[left.start, right.start]];
+  while (queue.length > 0) {
+    const [leftState, rightState] = queue.pop()!;
+    const leftStates = closureOf(left, leftClosures, leftState);
+    const rightStates = closureOf(right, rightClosures, rightState);
+    if (leftStates.includes(left.accept) && rightStates.includes(right.accept)) return true;
+    if (visited.size > MAX_PRODUCT_STATES) return true;
+    for (const currentLeft of leftStates) {
+      for (const currentRight of rightStates) {
+        for (const leftEdge of left.nodes[currentLeft]!.edges) {
+          for (const rightEdge of right.nodes[currentRight]!.edges) {
+            if (intersectRanges(leftEdge.ranges, rightEdge.ranges).length === 0) continue;
+            const key = `${leftEdge.to},${rightEdge.to}`;
+            if (visited.has(key)) continue;
+            visited.add(key);
+            queue.push([leftEdge.to, rightEdge.to]);
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function normalizeScopePattern(value: string): string {
+  return value.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+}
+
+function scopeStaticPrefix(pattern: string): string {
+  return pattern.split(SCOPE_GLOB_MAGIC, 1)[0]!.replace(/\/+$/, "");
+}
+
+/** 無法解析的 glob 語法退回靜態前綴比較：寧可多報衝突，也不要漏報。 */
+function staticPrefixesOverlap(left: string, right: string): boolean {
+  const leftPrefix = scopeStaticPrefix(left);
+  const rightPrefix = scopeStaticPrefix(right);
+  if (leftPrefix === "" || rightPrefix === "") return true;
+  return (
+    leftPrefix === rightPrefix ||
+    leftPrefix.startsWith(`${rightPrefix}/`) ||
+    rightPrefix.startsWith(`${leftPrefix}/`)
+  );
+}
+
+const scopeOverlapCache = new Map<string, boolean>();
+
+/**
+ * 兩個 scopePaths pattern 是否可能指向同一棵子樹。
+ *
+ * - 都沒有萬用字元時是路徑前綴比較：相同、或其中一方位於另一方底下。
+ * - 任一方是 glob 時用 NFA 交集判斷：逐層的 glob 對 `src/work` 這種資料夾，
+ *   以及 glob 對 glob，都會如實判定。
+ * - 前綴相似但不同子樹（例如 `src/work*.ts` 對 `src/work`）不算衝突。
+ */
+export function scopePatternsOverlap(left: string, right: string): boolean {
+  const a = normalizeScopePattern(left);
+  const b = normalizeScopePattern(right);
+  if (a === "" || b === "") return false;
+  if (a === "." || b === ".") return true;
+
+  if (!SCOPE_GLOB_MAGIC.test(a) && !SCOPE_GLOB_MAGIC.test(b)) {
+    return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  }
+
+  const key = a <= b ? `${a}\u0000${b}` : `${b}\u0000${a}`;
+  const cached = scopeOverlapCache.get(key);
+  if (cached !== undefined) return cached;
+
+  const leftNfa = buildScopePatternNfa(a);
+  const rightNfa = buildScopePatternNfa(b);
+  const overlap =
+    leftNfa === null || rightNfa === null
+      ? staticPrefixesOverlap(a, b)
+      : scopeNfasIntersect(leftNfa, rightNfa);
+
+  if (scopeOverlapCache.size >= MAX_OVERLAP_CACHE) scopeOverlapCache.clear();
+  scopeOverlapCache.set(key, overlap);
+  return overlap;
+}
+

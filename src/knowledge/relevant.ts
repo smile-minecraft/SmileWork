@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { KnowledgeEntry, KnowledgeLayer, KnowledgeType } from "../domain/knowledge.ts";
+import { scopePatternsOverlap } from "../shared/path-guard.ts";
 import { rowToKnowledgeEntry, type KnowledgeEntryRow } from "./versions.ts";
 
 export interface RelevantKnowledge {
@@ -20,9 +21,9 @@ function normalizePath(value: string): string {
 }
 
 /**
- * 知識的 scopePaths 是 glob，工作的 scopePaths 通常是實際的檔案或資料夾。
- * 沒有萬用字元時雙向接受「路徑本身或上層資料夾」；有萬用字元時用 Bun.Glob，
- * 並額外接受工作的資料夾是 glob 靜態前綴的情況。
+ * 單一路徑對單一 glob 的比對（知識的 scopePaths 是 glob，另一邊通常是實際的檔案
+ * 或資料夾）。判斷兩組 scopePaths 是否重疊請用 shared/path-guard.ts 的
+ * scopePatternsOverlap：它同時涵蓋 glob 對資料夾與 glob 對 glob。
  */
 export function globMatchesPath(pattern: string, path: string): boolean {
   const glob = normalizePath(pattern);
@@ -93,7 +94,7 @@ export function findRelevantKnowledge(
     .map(rowToKnowledgeEntry)
     .filter((entry) =>
       entry.scopePaths.some((scopePath) =>
-        workScopePaths.some((workPath) => globMatchesPath(scopePath, workPath)),
+        workScopePaths.some((workPath) => scopePatternsOverlap(scopePath, workPath)),
       ),
     )
     .sort(

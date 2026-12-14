@@ -136,34 +136,65 @@ function unquoteDiffPath(raw: string): string {
   return raw;
 }
 
-/** 解析 `git diff -U0` 的輸出，只掃新增的行。 */
+/** `@@ -oldStart,oldCount +newStart,newCount @@`；省略的 count 代表 1。 */
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+/**
+ * 解析 `git diff -U0` 的輸出，只掃新增的行。
+ *
+ * hunk 內的內容行必定帶 `+`、`-`、空白或 `\\` 前綴，所以新增的程式碼即使整行是
+ * `++ /dev/null`（在 diff 裡看起來就是 `+++ /dev/null`）也不會被當成檔案 header；
+ * 只有 `@@` 行數用完、離開 hunk 之後才解析 `--- `／`+++ `／`diff --git`。
+ */
 export function scanUnifiedDiff(diff: string): HygieneFinding[] {
   const findings: HygieneFinding[] = [];
   let path: string | null = null;
   let newLine = 0;
-  for (const line of diff.split("\n")) {
+  let oldRemaining = 0;
+  let newRemaining = 0;
+
+  for (const rawLine of diff.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+
+    // `diff --git` 與 `@@` 不可能是 hunk 內容（內容行一定有前綴字元），任何時候都解析。
     if (line.startsWith("diff --git ")) {
       path = null;
+      oldRemaining = 0;
+      newRemaining = 0;
       continue;
     }
+    const hunk = HUNK_HEADER.exec(line);
+    if (hunk) {
+      oldRemaining = hunk[2] === undefined ? 1 : Number(hunk[2]);
+      newRemaining = hunk[4] === undefined ? 1 : Number(hunk[4]);
+      newLine = Number(hunk[3]);
+      continue;
+    }
+
+    if (oldRemaining > 0 || newRemaining > 0) {
+      if (line.startsWith("+")) {
+        if (path !== null) findings.push(...scanLine(path, newLine, line.slice(1)));
+        newLine += 1;
+        newRemaining -= 1;
+      } else if (line.startsWith("-")) {
+        oldRemaining -= 1;
+      } else if (line.startsWith("\\")) {
+        // "\ No newline at end of file"：不算一行。
+      } else {
+        // 空白前綴的 context 行，以及部分工具輸出的空行。
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        newLine += 1;
+      }
+      continue;
+    }
+
     if (line.startsWith("+++ ")) {
       const target = unquoteDiffPath(line.slice(4).replace(/\t$/, ""));
       path = target === "/dev/null" ? null : target.replace(/^b\//, "");
       continue;
     }
     if (line.startsWith("--- ")) continue;
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) {
-      newLine = Number(hunk[1]);
-      continue;
-    }
-    if (path === null) continue;
-    if (line.startsWith("+")) {
-      findings.push(...scanLine(path, newLine, line.slice(1)));
-      newLine += 1;
-    } else if (line.startsWith(" ")) {
-      newLine += 1;
-    }
   }
   return findings;
 }

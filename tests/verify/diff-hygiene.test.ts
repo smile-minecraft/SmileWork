@@ -88,6 +88,56 @@ describe("規則掃描", () => {
       { rule: "ts-expect-error", path: "src/a.ts", line: 4, snippet: "// @ts-expect-error 新增" },
     ]);
   });
+
+  test("hunk 內新增的 ++ /dev/null 不會清空目前檔案路徑", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -0,0 +1,3 @@",
+      "+++ /dev/null",
+      "+// @ts-ignore",
+      "+export const cheat = 1;",
+    ].join("\n");
+    expect(scanUnifiedDiff(diff)).toEqual([
+      { rule: "ts-ignore", path: "src/a.ts", line: 2, snippet: "// @ts-ignore" },
+    ]);
+  });
+
+  test("hunk 內新增的 +++ 行不會竄改目前檔案路徑與行號", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,0 +1,3 @@",
+      "+++ b/forged.ts",
+      "+const list = [1, 2, 3];",
+      '+it.skip("x", () => {});',
+    ].join("\n");
+    expect(scanUnifiedDiff(diff)).toEqual([
+      { rule: "test-skip", path: "src/a.ts", line: 3, snippet: 'it.skip("x", () => {});' },
+    ]);
+  });
+
+  test("hunk 行數用完之後才解析下一個檔案的 header", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,1 +1,2 @@",
+      " const keep = 1;",
+      "+// eslint-disable-next-line",
+      "diff --git a/src/b.ts b/src/b.ts",
+      "--- a/src/b.ts",
+      "+++ b/src/b.ts",
+      "@@ -2,0 +3,1 @@",
+      "+// @ts-expect-error",
+    ].join("\n");
+    expect(scanUnifiedDiff(diff)).toEqual([
+      { rule: "eslint-disable", path: "src/a.ts", line: 2, snippet: "// eslint-disable-next-line" },
+      { rule: "ts-expect-error", path: "src/b.ts", line: 3, snippet: "// @ts-expect-error" },
+    ]);
+  });
 });
 
 describe("scopePaths 與 ruling 豁免", () => {

@@ -107,6 +107,35 @@ describe("brief 自動帶入相關知識", () => {
     });
   });
 
+  test("glob 對 glob 與 glob 對資料夾的重疊都會帶入相關知識", async () => {
+    await withWorkTools(async (context) => {
+      expectOk(
+        await context.call("knowledge_write", {
+          kind: "memory",
+          layer: "project",
+          knowledgeId: "glob-overlap-pitfall",
+          type: "pitfall",
+          title: "glob 重疊",
+          description: "glob 與資料夾重疊時也要帶入。",
+          scopePaths: ["src/**/*.tsx"],
+          content: "# glob 重疊\n\nglob 與資料夾重疊時也要帶入。\n",
+        }),
+      );
+      const work = expectOk(
+        await context.call("work_create", {
+          title: "glob 範圍",
+          scopePaths: ["src/web/**"],
+        }),
+      ).data.work;
+      const detail = expectOk(
+        await context.call("work_get", { id: work.id, format: "full" }),
+      ).data;
+      expect(
+        detail.relatedKnowledge.map((entry: { knowledgeId: string }) => entry.knowledgeId),
+      ).toContain("glob-overlap-pitfall");
+    });
+  });
+
   test("工作沒有 scopePaths 時不帶入任何相關知識", async () => {
     await withWorkTools(async (context) => {
       expectOk(
