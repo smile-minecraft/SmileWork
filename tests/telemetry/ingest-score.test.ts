@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db/index.ts";
@@ -890,3 +890,135 @@ describe("score CLI", () => {
     });
   });
 });
+
+describe("WorkBee v0.4.0 指標回歸", () => {
+  test("stalled 與 context_exhausted 計入中止", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      ingest(fixture, [
+        telemetryLine({ runId: "s1", model: "model-s", stopReason: "stalled" }),
+        telemetryLine({ runId: "s2", model: "model-s", stopReason: "context_exhausted" }),
+        telemetryLine({ runId: "s3", model: "model-s" }),
+      ]);
+
+      const report = computeScores(fixture.db, { role: "worker" });
+      const slice = findSlice(report, (item) => item.labels.model === "model-s");
+      const outcome = findDimension(slice, "outcome");
+      // 三筆中兩筆是異常中止（stalled、context_exhausted）→ 1 - 2/3
+      expect(componentRate(outcome, "abortFreeRate")).toBeCloseTo(1 / 3, 10);
+    });
+  });
+
+  test("max_steps === 0（不限步數）不進 stepEfficiency 分母", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      ingest(fixture, [
+        // 有步數上限：4 <= 16 × 0.75 → 有效率。
+        telemetryLine({ runId: "u1", model: "model-u", steps: 4, maxSteps: 16 }),
+        // WorkBee v0.4.0 用 0 代表不限步數，沒有上限可以比較。
+        telemetryLine({ runId: "u2", model: "model-u", steps: 40, maxSteps: 0 }),
+        telemetryLine({ runId: "u3", model: "model-u", steps: 120, maxSteps: 0 }),
+      ]);
+
+      const report = computeScores(fixture.db, { role: "worker" });
+      const slice = findSlice(report, (item) => item.labels.model === "model-u");
+      const execution = findDimension(slice, "execution");
+      // 只有 u1 進分母：1/1，而不是被兩筆不限步數的 run 拉成 1/3。
+      expect(componentRate(execution, "stepEfficiency")).toBe(1);
+    });
+  });
+
+  test("整組都是不限步數時 stepEfficiency 為 null、不懲罰其他子項", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      ingest(fixture, [
+        telemetryLine({ runId: "n1", model: "model-n", steps: 40, maxSteps: 0 }),
+        telemetryLine({ runId: "n2", model: "model-n", steps: 120, maxSteps: 0 }),
+      ]);
+
+      const report = computeScores(fixture.db, { role: "worker" });
+      const slice = findSlice(report, (item) => item.labels.model === "model-n");
+      const execution = findDimension(slice, "execution");
+      expect(componentRate(execution, "stepEfficiency")).toBeNull();
+      // 剩下的沙箱子項為 100，null 子項不參與重新正規化。
+      expect(componentRate(execution, "sandboxCleanRate")).toBe(1);
+      expect(execution.score).toBe(100);
+    });
+  });
+
+  test("Anthropic Messages 的 tokens.input 不含 cache_read 時快取分數不破百", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      ingest(fixture, [
+        // Anthropic Messages protocol：input 只記未快取的部分，cache_read 大於 input。
+        telemetryLine({ runId: "h1", model: "model-h", inputTokens: 200, cacheReadTokens: 800 }),
+        telemetryLine({ runId: "h2", model: "model-h", inputTokens: 200, cacheReadTokens: 800 }),
+      ]);
+
+      const report = computeScores(fixture.db, { role: "worker" });
+      const slice = findSlice(report, (item) => item.labels.model === "model-h");
+      const context = findDimension(slice, "contextCache");
+      // 1600 / (400 + 1600) 這種 algorithm 會破百；命中率一律夾在 1 以內。
+      expect(componentRate(context, "weightedCacheHitRate")).toBe(1);
+      expect(context.score).toBe(100);
+      // input < cache_read 時未快取 token 仍是 0，不會出現負數。
+      expect(slice.metrics.totalUncachedInputTokens).toBe(0);
+    });
+  });
+
+  test("orchestrator 無關聯遙測的切片 planCostRaw 為 null 且不污染中位數", async () => {
+    await withScoreFixture((fixture) => {
+      insertProject(fixture.db);
+      insertWork(fixture.db, {
+        workId: "t1",
+        status: "done",
+        resolution: "completed",
+        createdBy: "claude",
+        owner: "opencode",
+      });
+      insertWork(fixture.db, {
+        workId: "t2",
+        status: "done",
+        resolution: "completed",
+        createdBy: "agy-1",
+        owner: "opencode",
+      });
+      ingest(fixture, [
+        telemetryLine({ runId: "rt1", workId: "t1", model: "model-a", inputTokens: 400 }),
+      ]);
+
+      const report = computeScores(fixture.db, { role: "orchestrator" });
+      const claude = findSlice(report, (slice) => slice.labels.createdBy === "claude");
+      const agy = findSlice(report, (slice) => slice.labels.createdBy === "agy-1");
+
+      expect(claude.metrics.planCostRaw).toBeCloseTo(400, 10);
+      // agy-1 完全沒有關聯遙測：是「沒有資料」而不是「成本 0」。
+      expect(agy.metrics.planCostRaw).toBeNull();
+      expect(findDimension(agy, "planCostEfficiency").score).toBeNull();
+      // 中位數只由有遙測的切片決定，不會被 0 拉成 median(400, 0) = 200。
+      expect(report.planCostMedian).toBeCloseTo(400, 10);
+      expect(findDimension(claude, "planCostEfficiency").score).toBe(100);
+      // agy-1 只剩三個有分母的維度，全部 100。
+      expect(agy.score).toBe(100);
+    });
+  });
+
+  test("Scorecard 對不限步數顯示 steps <n>/∞", () => {
+    // 元件需要 apps/web 的 react 依賴，根目錄 bun test 不安裝它們，
+    // 這裡退回原始碼契約檢查：max_steps === 0 必須顯示 ∞ 而不是 /0。
+    const source = readFileSync(
+      join(import.meta.dir, "..", "..", "apps", "web", "src", "components", "ScorecardWorkspace.tsx"),
+      "utf8",
+    );
+    const legacy = source
+      .split("\n")
+      .filter((line) => line.includes("steps {run.steps}/{run.maxSteps}"));
+    expect(legacy).toEqual([]);
+    const stepsLine = source
+      .split("\n")
+      .filter((line) => line.includes("run.steps"))
+      .join("\n");
+    expect(stepsLine).toContain('run.maxSteps === 0 ? "∞" : run.maxSteps');
+  });
+});
+

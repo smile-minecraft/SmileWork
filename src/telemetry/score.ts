@@ -30,8 +30,20 @@ export const DEFAULT_ORCHESTRATOR_GROUP_BY: readonly OrchestratorGroupField[] = 
 /** 低於這個樣本數的切片會被標記 lowSample。 */
 export const LOW_SAMPLE_THRESHOLD = 5;
 
-/** 中止類 stop_reason：代表這次執行沒有正常收斂。 */
-export const ABORT_STOP_REASONS = ["loop_breaker", "timeout", "failed", "policy_denied"] as const;
+/**
+ * 中止類 stop_reason：代表這次執行沒有正常收斂。
+ *
+ * WorkBee v0.4.0 另外會回報 stalled（進度停滯）與 context_exhausted（上下文用盡），
+ * 兩者同樣是異常結束，不能算成正常收斂。
+ */
+export const ABORT_STOP_REASONS = [
+  "loop_breaker",
+  "timeout",
+  "failed",
+  "policy_denied",
+  "stalled",
+  "context_exhausted",
+] as const;
 
 /** 子項分數；`value` 為 0–1 的比例，分母為 0 時是 null。 */
 export interface ScoreComponent {
@@ -73,7 +85,10 @@ export interface ScoreSliceMetrics {
   readonly leftOpenWorkCount: number | null;
   /** orchestrator：done 且 resolution=completed 的工作數（Plan Cost 的分母）。 */
   readonly completedWorkCount: number | null;
-  /** orchestrator：本切片原始單位成本（uncached tokens / 通過的子工作數）。 */
+  /**
+   * orchestrator：本切片原始單位成本（uncached tokens / done 且 completed 的工作數）。
+   * 切片內完全沒有關聯遙測時是 null：代表「沒有資料」，而不是「成本 0」。
+   */
   readonly planCostRaw: number | null;
   /** orchestrator：專案內各切片原始值的中位數，標準化用。 */
   readonly planCostMedian: number | null;
@@ -163,6 +178,20 @@ interface WorkEventRow {
 /** 四捨五入到小數一位；先加一個極小值，避免 60.25 這種值被浮點誤差捨掉。 */
 function round1(value: number): number {
   return Math.round(value * 10 + 1e-9) / 10;
+}
+
+/**
+ * 加權快取命中率，一律落在 [0, 1]。
+ *
+ * WorkBee 的 Anthropic Messages protocol 回報的 `tokens.input` 不含 cache_read，
+ * 直接用 cacheReadTokens / inputTokens 會大於 1、讓快取子分數破百；分母取兩者的
+ * 較大值，等價於把比例夾在 1 以內，同時保留 tokens.input 已含 cache_read 的
+ * protocol（OpenAI 風格）原本的算法。
+ */
+function cacheHitRate(inputTokens: number, cacheReadTokens: number): number | null {
+  const promptTokens = Math.max(inputTokens, cacheReadTokens);
+  if (promptTokens <= 0) return null;
+  return cacheReadTokens / promptTokens;
 }
 
 function median(values: readonly number[]): number | null {
@@ -422,6 +451,7 @@ function workerSliceReport(
   let lowSpill = 0;
   let cleanSandbox = 0;
   let efficientSteps = 0;
+  let stepBudgeted = 0;
   let inputTokens = 0;
   let cacheReadTokens = 0;
   let execCalls = 0;
@@ -447,7 +477,12 @@ function workerSliceReport(
     ) {
       cleanSandbox += 1;
     }
-    if (run.steps <= run.max_steps * 0.75) efficientSteps += 1;
+    // max_steps === 0 是 WorkBee v0.4.0 的 unlimited：沒有步數上限可以比較，
+    // 不打進 stepEfficiency 的分母，避免不限步數的 run 被當成沒效率。
+    if (run.max_steps > 0) {
+      stepBudgeted += 1;
+      if (run.steps <= run.max_steps * 0.75) efficientSteps += 1;
+    }
     inputTokens += run.input_tokens;
     cacheReadTokens += run.cache_read_tokens;
     execCalls += run.codemode_exec_calls;
@@ -460,14 +495,14 @@ function workerSliceReport(
 
   const firstPassRate = linkedWorkCount === 0 ? null : passedWorkCount / linkedWorkCount;
   const abortFreeRate = sampleSize === 0 ? null : 1 - abortCount / sampleSize;
-  const weightedCacheHitRate = inputTokens === 0 ? null : cacheReadTokens / inputTokens;
+  const weightedCacheHitRate = cacheHitRate(inputTokens, cacheReadTokens);
   const prefixStability = sampleSize === 0 ? null : drifting / sampleSize;
   const lowSpillBonus = sampleSize === 0 ? null : lowSpill / sampleSize;
   const preflightAttempts = execCalls + preflightRejects;
   const preflightPassRate =
     preflightAttempts === 0 ? null : 1 - preflightRejects / preflightAttempts;
   const sandboxCleanRate = sampleSize === 0 ? null : cleanSandbox / sampleSize;
-  const stepEfficiency = sampleSize === 0 ? null : efficientSteps / sampleSize;
+  const stepEfficiency = stepBudgeted === 0 ? null : efficientSteps / stepBudgeted;
 
   const outcomeComponents: ScoreComponent[] = [
     { key: "firstPassRate", label: "一次通過率", weight: 70, value: firstPassRate },
@@ -735,6 +770,7 @@ function draftOrchestratorSlice(
   let completedWorkCount = 0;
   let scopeViolationCount = 0;
   let uncachedTotal = 0;
+  let telemetryLinked = false;
   const drilldown = new Set<string>();
 
   for (const work of bucket.works) {
@@ -748,7 +784,10 @@ function draftOrchestratorSlice(
     const passed = completed && !facts.failingEvidence.has(work.work_id);
 
     if (completed) completedWorkCount += 1;
-    uncachedTotal += facts.uncachedByWork.get(work.work_id) ?? 0;
+    // run_telemetry 有這個工作的列時，uncachedByWork 才會有鍵。
+    const uncached = facts.uncachedByWork.get(work.work_id);
+    if (uncached !== undefined) telemetryLinked = true;
+    uncachedTotal += uncached ?? 0;
 
     if (delegated) {
       delegatedClosedCount += 1;
@@ -777,7 +816,10 @@ function draftOrchestratorSlice(
     specChurnCount,
     completedWorkCount,
     scopeViolationCount,
-    planCostRaw: completedWorkCount === 0 ? null : uncachedTotal / completedWorkCount,
+    // 完全沒有關聯遙測時是 null（沒有資料）而不是 0 成本：0 會被當成滿分，
+    // 還會把 planCostMedian 拉成 0 汙染其他有遙測的切片。
+    planCostRaw:
+      completedWorkCount === 0 || !telemetryLinked ? null : uncachedTotal / completedWorkCount,
     drilldown: sortedDrilldown,
   };
 }
@@ -798,6 +840,8 @@ function orchestratorSliceReport(
   const scopeHygiene =
     sampleSize === 0 ? null : 1 - draft.scopeViolationCount / sampleSize;
   const planCostRaw = draft.planCostRaw;
+  // planCostRaw 為 null 代表切片沒有任何關聯遙測：不給分、也不參與中位數正規化；
+  // 真的有遙測且量到 0 成本（例如 token 全部命中快取）才給滿分。
   const planCostScore =
     planCostRaw === null
       ? null

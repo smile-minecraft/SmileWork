@@ -122,7 +122,8 @@ function TelemetryPanel({
                 <span>harness {run.harness}</span>
                 <span>model {run.model}</span>
                 <span>
-                  steps {run.steps}/{run.maxSteps}
+                  {/* WorkBee v0.4.0 用 max_steps === 0 表示不限步數，顯示成 ∞ 而不是 /0。 */}
+                  steps {run.steps}/{run.maxSteps === 0 ? "∞" : run.maxSteps}
                 </span>
                 <span>uncached {formatTokens(run.uncachedInputTokens)}</span>
                 <span>duration {run.durationMs}ms</span>
