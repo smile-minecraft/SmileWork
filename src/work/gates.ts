@@ -1025,13 +1025,21 @@ export function evaluateContractGate(input: ContractGateInput): GateIssue[] {
   return [contractMissingIssue(evaluation, input)];
 }
 
-/** 回傳本次豁免的稽核內容；沒有命中合約或被豁免時為 null。 */
+/**
+ * 回傳本次豁免的稽核內容；只有真的靠 ruling 繞過阻擋時才記一筆。
+ * 合約都正常通過（沒有設定錯誤、工作區問題或缺證據）時，ruling 只是留著，
+ * 不算豁免，因此回 null。
+ */
 export function contractOverrideRecord(
   input: ContractGateInput,
 ): ContractOverrideRecord | null {
   const evaluation = evaluateContracts(input);
   if (!evaluation || !evaluation.overrideRuling) return null;
-  if (evaluation.matched.length === 0 && evaluation.configError === null) return null;
+  const bypassed =
+    evaluation.configError !== null ||
+    evaluation.workspaceProblem !== null ||
+    evaluation.missing.length > 0;
+  if (!bypassed) return null;
   return {
     configPath: evaluation.state.configPath,
     contracts: [...new Set(evaluation.matched.map((contract) => contract.name))],

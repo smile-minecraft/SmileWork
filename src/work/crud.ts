@@ -1331,6 +1331,15 @@ function prepareBaseCommitRefresh(
   ) {
     return null;
   }
+  return resolveBaseCommitRefresh(project, input, current);
+}
+
+/** 用目前的 work 計算 baseCommit refresh；交易內補算時也走這裡。 */
+function resolveBaseCommitRefresh(
+  project: ProjectContext,
+  input: UpdateWorkInput,
+  current: WorkView,
+): BaseCommitRefresh {
   return computeBaseCommitRefresh(
     resolveWorkRoot({
       projectRoot: project.worktreePath,
@@ -1544,6 +1553,8 @@ export function updateWork(
         if (current.version !== input.expectedVersion) {
           throw versionConflict(current, input.expectedVersion);
         }
+        /** 交易外預先算好的 refresh；在交易內呼叫時為 null，由下面補算。 */
+        let resolvedBaseRefresh = baseRefresh;
 
         const evidenceItems = input.evidence ?? [];
         const continuityItems = evidenceItems.filter(
@@ -1638,16 +1649,11 @@ export function updateWork(
               { workId: current.id, status: current.status },
             );
           }
-          if (baseRefresh === null) {
-            throw new SmileworkError(
-              ERROR_CODES.internal,
-              "無法取得 baseCommit refresh 的伺服器計算結果。",
-              "重新讀取工作後再試一次；若持續失敗，請回報此問題。",
-              { workId: current.id },
-            );
-          }
+          // 交易外沒算到時（呼叫端已經自己在交易內）就在這裡補算：
+          // 版本、狀態與擁有者都已在上面驗過，補算不會放寬任何檢查。
+          resolvedBaseRefresh = baseRefresh ?? resolveBaseCommitRefresh(project, input, current);
         }
-        const effectiveBaseCommit = baseRefresh?.baseCommit ?? current.baseCommit;
+        const effectiveBaseCommit = resolvedBaseRefresh?.baseCommit ?? current.baseCommit;
         if (status === "cancelled") resolution = "abandoned";
         else if (status !== "done") resolution = null;
 
@@ -1859,7 +1865,7 @@ export function updateWork(
         if (effectiveWorkerSessionId !== current.workerSessionId) {
           changedFields.push("workerSessionId");
         }
-        if (baseRefresh?.changed === true) changedFields.push("baseCommit");
+        if (resolvedBaseRefresh?.changed === true) changedFields.push("baseCommit");
         if (continuityItems.length > 0) changedFields.push("continuity");
 
         const now = nowIso();
@@ -1920,17 +1926,17 @@ export function updateWork(
           });
         }
 
-        if (baseRefresh?.changed === true) {
+        if (resolvedBaseRefresh?.changed === true) {
           appendEvent(db, {
             projectId: project.projectId,
             kind: "base_commit_refreshed",
             actor,
             workId: input.id,
-            summary: `審查基準從 ${baseRefresh.previousBaseCommit?.slice(0, 12) ?? "（未記錄）"} 前進到 ${baseRefresh.baseCommit.slice(0, 12)}`,
+            summary: `審查基準從 ${resolvedBaseRefresh.previousBaseCommit?.slice(0, 12) ?? "（未記錄）"} 前進到 ${resolvedBaseRefresh.baseCommit.slice(0, 12)}`,
             details: {
-              previousBaseCommit: baseRefresh.previousBaseCommit,
-              baseCommit: baseRefresh.baseCommit,
-              upstreamRef: baseRefresh.upstreamRef,
+              previousBaseCommit: resolvedBaseRefresh.previousBaseCommit,
+              baseCommit: resolvedBaseRefresh.baseCommit,
+              upstreamRef: resolvedBaseRefresh.upstreamRef,
             },
             now,
           });
@@ -2023,13 +2029,13 @@ export function updateWork(
           work,
           evidence: evidence.map(compactEvidenceView),
           addedEvidence: addedEvidence.map(compactEvidenceView),
-          ...(input.refreshBaseCommit === true && baseRefresh !== null
+          ...(input.refreshBaseCommit === true && resolvedBaseRefresh !== null
             ? {
                 baseCommitRefresh: {
-                  changed: baseRefresh.changed,
-                  previousBaseCommit: baseRefresh.previousBaseCommit,
-                  baseCommit: baseRefresh.baseCommit,
-                  upstreamRef: baseRefresh.upstreamRef,
+                  changed: resolvedBaseRefresh.changed,
+                  previousBaseCommit: resolvedBaseRefresh.previousBaseCommit,
+                  baseCommit: resolvedBaseRefresh.baseCommit,
+                  upstreamRef: resolvedBaseRefresh.upstreamRef,
                 },
               }
             : {}),

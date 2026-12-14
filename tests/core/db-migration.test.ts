@@ -45,6 +45,31 @@ const REQUIRED_INDEXES = [
   "idx_work_items_project_status",
 ] as const;
 
+/**
+ * 模擬另一個程序在我們檢查完欄位之後、補欄位之前插隊：
+ * 第一次查 schema_migrations 欄位時先讓對方補上 sha256，再回報舊的欄位清單。
+ */
+function racingSchemaUpgrade(db: Database, addColumn: () => void): Database {
+  let firstLook = true;
+  return new Proxy(db, {
+    get(target, property) {
+      if (property === "query") {
+        return (sql: string) => {
+          const statement = target.query(sql);
+          if (!firstLook || !sql.includes("table_info(schema_migrations)")) return statement;
+          firstLook = false;
+          addColumn();
+          return {
+            all: () => [{ name: "version" }, { name: "name" }, { name: "applied_at" }],
+          };
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as Database;
+}
+
 describe("資料庫與 migration", () => {
   test("migration 目錄可由原始碼佈局找到", () => {
     expect(existsSync(join(migrationsDirectory({}), "0001_initial.sql"))).toBe(true);
@@ -686,6 +711,53 @@ describe("資料庫與 migration", () => {
         expect(versions).toEqual([1, 2]);
       } finally {
         second.close();
+      }
+    });
+  });
+
+  test("另一個程序同時補上 sha256 欄位時，migrate 不會撞 duplicate column", async () => {
+    await withTempDir("migrate-alter-race", async (dir) => {
+      const migrations = join(dir, "migrations");
+      mkdirSync(migrations);
+      writeFileSync(
+        join(migrations, "0001_test.sql"),
+        "CREATE TABLE sample (id INTEGER PRIMARY KEY) STRICT;\n",
+        "utf8",
+      );
+      const dbPath = join(dir, "db.sqlite");
+
+      const setup = new Database(dbPath);
+      try {
+        setup.exec(`
+          CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+          ) STRICT;
+        `);
+      } finally {
+        setup.close();
+      }
+
+      const db = new Database(dbPath);
+      try {
+        const raced = racingSchemaUpgrade(db, () => {
+          const other = new Database(dbPath);
+          try {
+            other.exec("ALTER TABLE schema_migrations ADD COLUMN sha256 TEXT");
+          } finally {
+            other.close();
+          }
+        });
+
+        expect(migrate(raced, migrations)).toBe(1);
+        const columns = db
+          .query<{ name: string }, []>("PRAGMA table_info(schema_migrations)")
+          .all()
+          .map((column) => column.name);
+        expect(columns).toContain("sha256");
+      } finally {
+        db.close();
       }
     });
   });

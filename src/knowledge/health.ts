@@ -171,32 +171,49 @@ function loadEntries(
     .all(projectId);
 }
 
+/** 只有這兩種 action 算命中；retire／promote 等維護事件不算。 */
+const HIT_ACTIONS = ["read", "brief_hit"] as const;
+
 /**
- * 專案可見的命中：專案層只看同一專案；全域層接受舊的 null 專案讀取與
- * 這個專案自己的 brief_hit，避免把其他專案的命中算進來。
+ * 命中事件的專案範圍。專案情境下：專案層只看同一專案，全域層接受舊的
+ * null 專案讀取與這個專案自己的 brief_hit，避免把其他專案的命中算進來。
+ * 沒有專案情境（projectId === null）時，全域層的命中全部計入；這裡不能
+ * 綁 null 去比 `project_id = NULL`，那個條件永遠不成立。
  */
+function usageScopeFilter(projectId: string | null): {
+  sql: string;
+  params: string[];
+} {
+  if (projectId === null) {
+    return { sql: "(layer = 'global')", params: [] };
+  }
+  return {
+    sql: "((layer = 'project' AND project_id = ?) OR (layer = 'global' AND (project_id IS NULL OR project_id = ?)))",
+    params: [projectId, projectId],
+  };
+}
+
 function loadUsageRows(
   db: Database,
   projectId: string | null,
   knowledgeIds: readonly string[],
 ): UsageAggregateRow[] {
   const rows: UsageAggregateRow[] = [];
+  const scope = usageScopeFilter(projectId);
   for (let start = 0; start < knowledgeIds.length; start += SQL_PARAM_CHUNK) {
     const chunk = knowledgeIds.slice(start, start + SQL_PARAM_CHUNK);
     rows.push(
       ...db
-        .query<UsageAggregateRow, (string | null)[]>(
+        .query<UsageAggregateRow, string[]>(
           `SELECT knowledge_id, layer, project_id,
                   COUNT(*) AS hit_count, MAX(created_at) AS last_hit_at
            FROM usage_events
            WHERE knowledge_id IN (${placeholders(chunk.length)})
-             AND (
-               (layer = 'project' AND project_id = ?)
-               OR (layer = 'global' AND (project_id IS NULL OR project_id = ?))
-             )
+             AND action IN (${placeholders(HIT_ACTIONS.length)})
+             AND ${scope.sql}
            GROUP BY knowledge_id, layer, project_id`,
         )
-        .all(...chunk, projectId, projectId),
+        .all(...chunk, ...HIT_ACTIONS, ...scope.params),
     );
   }
   return rows;
@@ -224,22 +241,20 @@ function loadBriefHitRows(
   knowledgeIds: readonly string[],
 ): BriefHitRow[] {
   const rows: BriefHitRow[] = [];
+  const scope = usageScopeFilter(projectId);
   for (let start = 0; start < knowledgeIds.length; start += SQL_PARAM_CHUNK) {
     const chunk = knowledgeIds.slice(start, start + SQL_PARAM_CHUNK);
     rows.push(
       ...db
-        .query<BriefHitRow, (string | null)[]>(
+        .query<BriefHitRow, string[]>(
           `SELECT usage_id, knowledge_id, layer, details, created_at
            FROM usage_events
            WHERE action = 'brief_hit'
              AND knowledge_id IN (${placeholders(chunk.length)})
-             AND (
-               (layer = 'project' AND project_id = ?)
-               OR (layer = 'global' AND (project_id IS NULL OR project_id = ?))
-             )
+             AND ${scope.sql}
            ORDER BY created_at, rowid`,
         )
-        .all(...chunk, projectId, projectId),
+        .all(...chunk, ...scope.params),
     );
   }
   return rows;

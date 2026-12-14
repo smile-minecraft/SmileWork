@@ -60,9 +60,24 @@ function listMigrations(directory: string): MigrationFile[] {
   return entries;
 }
 
+function migrationTableHasHashColumn(db: Database): boolean {
+  return db
+    .query<{ name: string }, []>("PRAGMA table_info(schema_migrations)")
+    .all()
+    .some((column) => column.name === "sha256");
+}
+
+/** 另一個程序搶先補上欄位時，SQLite 回的是 duplicate column name。 */
+function isDuplicateColumnError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /duplicate column name/i.test(message);
+}
+
 /**
  * `schema_migrations` 由程式建立，不屬於任何 migration 檔。
  * 舊版資料庫沒有 sha256 欄位，這裡只補欄位，不重寫既有資料。
+ * 補欄位要先取得寫入鎖再重新確認，兩個程序同時啟動才不會都判定缺欄位而互撞；
+ * 已經有欄位時維持唯讀，不拿寫入鎖。
  */
 function ensureMigrationTable(db: Database): void {
   db.exec(`
@@ -74,13 +89,17 @@ function ensureMigrationTable(db: Database): void {
     ) STRICT
   `);
 
-  const columns = db
-    .query<{ name: string }, []>("PRAGMA table_info(schema_migrations)")
-    .all()
-    .map((column) => column.name);
-  if (!columns.includes("sha256")) {
-    db.exec("ALTER TABLE schema_migrations ADD COLUMN sha256 TEXT");
-  }
+  if (migrationTableHasHashColumn(db)) return;
+
+  withImmediateTransaction(db, () => {
+    if (migrationTableHasHashColumn(db)) return;
+    try {
+      db.exec("ALTER TABLE schema_migrations ADD COLUMN sha256 TEXT");
+    } catch (error) {
+      // 交易外已經有人補上時，這裡會撞 duplicate column；欄位存在就是完成。
+      if (!isDuplicateColumnError(error)) throw error;
+    }
+  });
 }
 
 function migrationHash(path: string): string {

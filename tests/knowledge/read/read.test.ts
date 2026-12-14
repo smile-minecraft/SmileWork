@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { createKnowledgeEntry } from "../../../src/knowledge/store.ts";
+import { registerProject } from "../../../src/project/registry.ts";
 import { tool as knowledgeRead } from "../../../src/tools/knowledge/read.ts";
 import {
   appendVersion,
@@ -31,6 +33,9 @@ interface ReadData {
     kind: string;
     currentVersion: number;
     status: string;
+    /** 樂觀鎖版本，之後的更新工具要用同一個值。 */
+    version: number;
+    scopePaths: string[];
   };
   version: ReadVersionView;
   content: string;
@@ -146,6 +151,39 @@ describe("knowledge_read", () => {
       expect(result.entry.layer).toBe("global");
       expect(result.entry.projectId).toBeNull();
       expect(result.content).toBe("全域內容");
+    });
+  });
+
+  test("entry 帶 scopePaths 與樂觀鎖 version", async () => {
+    await withKnowledgeFixture(async (fixture) => {
+      const entry = withDatabase(fixture, (db) => {
+        registerProject(db, fixture.project);
+        return createKnowledgeEntry(
+          db,
+          {
+            knowledgeId: "k-read-scope",
+            layer: "project",
+            projectId: fixture.project.projectId,
+            kind: "memory",
+            type: "decision",
+            title: "範圍知識",
+            scopePaths: ["src/**/*.ts", "docs/**"],
+            content: "# 範圍知識\n\n內容\n",
+            actor: "build",
+            actorModel: "test-model",
+          },
+          { env: fixture.env },
+        );
+      });
+
+      const result = dataOf<ReadData>(
+        await callTool(knowledgeRead, { knowledgeId: "k-read-scope" }, fixture),
+      );
+
+      expect(result.entry.version).toBe(entry.version);
+      expect(result.entry.version).toBe(1);
+      expect(result.entry.scopePaths).toEqual(entry.scopePaths);
+      expect(result.entry.scopePaths).toEqual(["docs/**", "src/**/*.ts"]);
     });
   });
 

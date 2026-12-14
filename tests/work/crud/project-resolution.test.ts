@@ -98,6 +98,38 @@ describe("非 git 專案的工作工具", () => {
     });
   });
 
+  test("結案與審查工具也共用 PROJECT_UNRESOLVED 錯誤碼", async () => {
+    await withTempHome("work-complete-project-missing", async (home) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        SMILEWORK_HOME: home,
+        SMILEWORK_PROJECT: join(home, "not-a-repo"),
+        SMILEWORK_ACTOR: "build",
+      };
+      const completeTool = toolByName("work_complete");
+      const reviewTool = toolByName("work_review");
+      if (!completeTool || !reviewTool) throw new Error("registry 缺少結案或審查工具。");
+
+      const completed = parse(
+        await runTool(
+          completeTool,
+          { id: "work-x", expectedVersion: 1, acceptance: [] },
+          { env, cwd: home },
+        ),
+      );
+      expect(completed).toMatchObject({ ok: false, code: "PROJECT_UNRESOLVED" });
+
+      const reviewed = parse(
+        await runTool(
+          reviewTool,
+          { id: "work-x", expectedVersion: 1, verdict: "approve" },
+          { env, cwd: home },
+        ),
+      );
+      expect(reviewed).toMatchObject({ ok: false, code: "PROJECT_UNRESOLVED" });
+    });
+  });
+
   test("專案路徑不存在時回 PROJECT_UNRESOLVED", async () => {
     await withTempHome("work-project-missing", async (home) => {
       const env: NodeJS.ProcessEnv = {
