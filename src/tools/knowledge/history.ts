@@ -23,6 +23,12 @@ export const tool = defineTool({
   description:
     "列出知識的每個版本、與前一版的 unified diff、作者、理由與來源訊號。第一版會和空內容比較；不記錄使用事件。",
   domain: "knowledge",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema,
   handler(input, context) {
     const parsed = parseKnowledgeInput(inputSchema, input);

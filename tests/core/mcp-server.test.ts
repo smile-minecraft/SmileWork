@@ -100,6 +100,16 @@ describe("MCP 伺服器骨架", () => {
       const names = listed.tools.map((tool) => tool.name).sort();
       expect(names).toEqual([...EXPECTED_TOOLS]);
       expect(listed.tools.every((tool) => tool.inputSchema.type === "object")).toBe(true);
+      // Managed MCP 依 annotations 分類工具，缺標記的工具會被歸成非唯讀。
+      expect(
+        listed.tools.every(
+          (tool) =>
+            typeof tool.annotations?.readOnlyHint === "boolean" &&
+            typeof tool.annotations?.destructiveHint === "boolean" &&
+            typeof tool.annotations?.idempotentHint === "boolean" &&
+            typeof tool.annotations?.openWorldHint === "boolean",
+        ),
+      ).toBe(true);
 
       // 工具會陸續從佔位實作換成真的實作，這裡只驗證成功與失敗共用的外框。
       const called = await running.client.callTool({ name: "status", arguments: {} });

@@ -33,6 +33,12 @@ export const tool = defineTool({
   description:
     "把知識標成退役，保留所有歷史版本，並把技能資料夾或記憶檔移到封存區。重複呼叫不會新增版本。",
   domain: "knowledge",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema,
   handler(input, context) {
     const parsed = parseKnowledgeInput(inputSchema, input);

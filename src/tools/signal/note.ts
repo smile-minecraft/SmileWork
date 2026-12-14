@@ -19,9 +19,14 @@ const inputSchema = z.object({
 export const tool = defineTool({
   name: "signal_note",
   title: "記錄訊號",
-  description:
-    "記錄糾正、失敗、修好等訊號；可連結工作與 refs，idempotencyKey 重送。",
+  description: "記錄訊號；同 idempotencyKey 只記一次。",
   domain: "signal",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   validation: "handler",
   inputSchema,
   handler(input, context) {

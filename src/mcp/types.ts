@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { ToolAnnotations } from "@modelcontextprotocol/server";
 import type { ZodObject, ZodRawShape } from "zod";
 import type { Actor, ProjectContext } from "../domain/index.ts";
 import type { ToolResult } from "../shared/result.ts";
@@ -22,5 +23,10 @@ export interface ToolDefinition {
   description: string;
   domain: ToolDomain;
   inputSchema: ZodObject<ZodRawShape>;
+  /**
+   * MCP 的 ToolAnnotations。Managed MCP 依 readOnlyHint／destructiveHint 自動分類工具
+   * （唯讀工具才會暴露給 scout 與 verifier）；registry 載入時要求四個欄位都明確標記。
+   */
+  annotations?: ToolAnnotations;
   handler: (input: Record<string, unknown>, context: ToolContext) => Promise<ToolResult> | ToolResult;
 }

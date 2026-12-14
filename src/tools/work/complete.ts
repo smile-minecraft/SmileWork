@@ -14,6 +14,12 @@ export const tool = defineTool({
   description:
     "檢查驗收、證據、依賴與審查後結案；非高風險可從 in_progress 直接結案。中高風險需目前工作區上成功的 verify_run 證據並通過 diff 衛生與 scopePaths 檢查，高風險另需非 owner approve。",
   domain: "work",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
   inputSchema: z.object({
     id: z.string().min(1),
     expectedVersion: z.number().int().min(1),

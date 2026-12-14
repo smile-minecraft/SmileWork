@@ -18,6 +18,12 @@ export const tool = defineTool({
   description:
     "把訊號標記為 new、consumed 或 dismissed，可附處理理由與結果參照。只更新狀態與處理資訊，不改原始內容與建立時間；任何一個 id 不存在就整批不更新。",
   domain: "signal",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   validation: "handler",
   inputSchema,
   handler(input, context) {

@@ -1,4 +1,10 @@
-import type { McpServer } from "@modelcontextprotocol/server";
+import type {
+  McpServer,
+  StandardSchemaWithJSON,
+  ToolAnnotations,
+} from "@modelcontextprotocol/server";
+import type { ZodObject, ZodRawShape } from "zod";
+import type { ToolPresentation } from "./profiles.ts";
 import { tool as workCreate } from "../tools/work/create.ts";
 import { tool as workGet } from "../tools/work/get.ts";
 import { tool as workList } from "../tools/work/list.ts";
@@ -68,8 +74,92 @@ if (TOOLS_BY_NAME.size !== TOOL_DEFINITIONS.length) {
   throw new Error("工具名稱重複，registry 無法載入。");
 }
 
+/** annotations 是 Managed MCP 分類工具的唯一依據；缺標記等於被歸成非唯讀。 */
+const REQUIRED_ANNOTATION_KEYS = [
+  "readOnlyHint",
+  "destructiveHint",
+  "idempotentHint",
+  "openWorldHint",
+] as const;
+
+/** 取出工具標記；四個欄位沒寫滿就當場失敗，不要讓分類在 tools/list 才默默出錯。 */
+export function toolAnnotations(tool: ToolDefinition): ToolAnnotations {
+  const annotations = tool.annotations;
+  if (annotations === undefined) throw new Error(`工具 ${tool.name} 缺少 annotations。`);
+  for (const key of REQUIRED_ANNOTATION_KEYS) {
+    if (typeof annotations[key] !== "boolean") {
+      throw new Error(`工具 ${tool.name} 的 annotations.${key} 必須是布林值。`);
+    }
+  }
+  return annotations;
+}
+
+for (const tool of TOOL_DEFINITIONS) toolAnnotations(tool);
+
 export function toolByName(name: string): ToolDefinition | null {
   return TOOLS_BY_NAME.get(name) ?? null;
+}
+
+/** 掛載工具時交給 SDK 的設定；title 與 description 依 profile 決定，其餘固定。 */
+export interface ToolRegistrationConfig {
+  title?: string;
+  description: string;
+  inputSchema: StandardSchemaWithJSON;
+  annotations: ToolAnnotations;
+}
+
+/** 同一份工具只描述一次，但會出現在所有 profile 的 tools/list，重複的樣板字串最花 token。 */
+const REPEATED_SCHEMA_KEYS = new Set(["$schema", "default"]);
+
+function stripRepeatedSchemaKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripRepeatedSchemaKeys);
+  if (value === null || typeof value !== "object") return value;
+  const stripped: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (REPEATED_SCHEMA_KEYS.has(key)) continue;
+    stripped[key] = stripRepeatedSchemaKeys(entry);
+  }
+  return stripped;
+}
+
+/**
+ * worker 的 tools/list 有 3000 token 上限，annotations 又讓每個工具多出約 27 token，
+ * 所以 worker 省略 JSON Schema 裡重複的樣板：`$schema`（MCP 的 inputSchema 本來就是
+ * JSON Schema 2020-12）與欄位 `default`（zod 仍在伺服器端套用預設值）。
+ * 驗證、預設行為與其他 profile 的 tools/list 都不變。
+ */
+function compactInputSchema(schema: ZodObject<ZodRawShape>): StandardSchemaWithJSON {
+  const base = passThroughInputSchema(schema);
+  const jsonSchema = base["~standard"].jsonSchema;
+  return {
+    "~standard": {
+      ...base["~standard"],
+      jsonSchema: {
+        input: (options) =>
+          stripRepeatedSchemaKeys(jsonSchema.input(options)) as Record<string, unknown>,
+        output: (options) => jsonSchema.output(options),
+      },
+    },
+  };
+}
+
+/**
+ * 掛載設定的單一來源；registry 與 profile 篩選都走這裡，
+ * annotations 才不會在其中一條路徑漏掉。
+ */
+export function toolRegistrationConfig(
+  tool: ToolDefinition,
+  presentation: ToolPresentation,
+  options: { compactInputSchema?: boolean } = {},
+): ToolRegistrationConfig {
+  return {
+    title: presentation.title,
+    description: presentation.description,
+    inputSchema: options.compactInputSchema
+      ? compactInputSchema(tool.inputSchema)
+      : passThroughInputSchema(tool.inputSchema),
+    annotations: toolAnnotations(tool),
+  };
 }
 
 /** 把目前 registry 的全部工具註冊到 MCP 伺服器。 */
@@ -77,11 +167,7 @@ export function registerTools(server: McpServer): void {
   for (const tool of TOOL_DEFINITIONS) {
     server.registerTool(
       tool.name,
-      {
-        title: tool.title,
-        description: tool.description,
-        inputSchema: passThroughInputSchema(tool.inputSchema),
-      },
+      toolRegistrationConfig(tool, { title: tool.title, description: tool.description }),
       async (input: unknown) => runTool(tool, (input ?? {}) as Record<string, unknown>),
     );
   }
