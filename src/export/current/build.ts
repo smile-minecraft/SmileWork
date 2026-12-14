@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 import { compareCodePoints, sha256Bytes, uniqueSorted } from "../../export/v3/canonical.ts";
 import type {
@@ -702,6 +702,33 @@ function allocateKnowledgeId(
   return candidate;
 }
 
+const KNOWLEDGE_STORE_DIR = "knowledge-store";
+
+/**
+ * 原生知識快照以 <SMILEWORK_HOME>/knowledge-store 為根目錄存放（例如 sha256/<digest>.md）。
+ * 舊資料可能留下絕對路徑或相對於 SMILEWORK_HOME 的路徑，讀取時一併相容，且相對路徑不得逃出根目錄。
+ */
+function resolveKnowledgeSnapshot(home: string, snapshotPath: string): string {
+  if (isAbsolute(snapshotPath)) {
+    return snapshotPath;
+  }
+  const storeRoot = join(home, KNOWLEDGE_STORE_DIR);
+  const inStore = join(storeRoot, snapshotPath);
+  if (isInsideRoot(storeRoot, inStore) && existsSync(inStore)) {
+    return inStore;
+  }
+  const inHome = join(home, snapshotPath);
+  if (isInsideRoot(home, inHome) && existsSync(inHome)) {
+    return inHome;
+  }
+  return inStore;
+}
+
+function isInsideRoot(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 function buildKnowledge(
   db: Database,
   home: string,
@@ -761,9 +788,7 @@ function buildKnowledge(
         warnings.add(`KNOWLEDGE_VERSION_INVALID ${row.knowledge_id} v${version.version}`);
         continue;
       }
-      const absolute = isAbsolute(version.snapshot_path)
-        ? version.snapshot_path
-        : join(home, version.snapshot_path);
+      const absolute = resolveKnowledgeSnapshot(home, version.snapshot_path);
       if (!existsSync(absolute)) {
         warnings.add(`KNOWLEDGE_SNAPSHOT_MISSING ${row.knowledge_id} v${version.version}`);
         continue;

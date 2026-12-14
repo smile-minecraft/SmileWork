@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { exportCurrent } from "../../src/export/current/index.ts";
 import { importPackage } from "../../src/import/index.ts";
 import { openDatabase } from "../../src/db/index.ts";
+import { createKnowledgeEntry } from "../../src/knowledge/store.ts";
 import { validatePackage } from "../export-format/helpers/package.ts";
 import { writePackage } from "../export-format/helpers/writer.ts";
 import type { PackageInput } from "../export-format/helpers/types.ts";
+import { insertTestProject } from "../helpers/db.ts";
 import { withTempHome } from "../helpers/temp.ts";
 import {
   FIXED_CREATED_AT,
@@ -376,6 +378,73 @@ describe("目前資料庫匯出完整格式", () => {
     } finally {
       removeDir(root);
     }
+  });
+
+  test("原生 knowledge_write 建立的快照會從 knowledge-store 匯出", async () => {
+    await withTempHome("import-export-native-knowledge", async (home, homeRoot) => {
+      const env: NodeJS.ProcessEnv = { ...process.env, SMILEWORK_HOME: home };
+      const decisionBody = "# 原生決策\n\n快照必須從 knowledge-store 讀出來。\n";
+      const pitfallBody = "# 原生陷阱\n";
+      const db = openDatabase({ home });
+      try {
+        insertTestProject(db, "native-project");
+        createKnowledgeEntry(
+          db,
+          {
+            knowledgeId: "native-decision",
+            layer: "project",
+            projectId: "native-project",
+            kind: "memory",
+            type: "decision",
+            title: "原生決策",
+            description: "從 knowledge-store 匯出",
+            content: decisionBody,
+            actor: "build",
+          },
+          { env },
+        );
+        createKnowledgeEntry(
+          db,
+          {
+            knowledgeId: "native-global",
+            layer: "global",
+            kind: "memory",
+            type: "pitfall",
+            title: "原生全域陷阱",
+            description: "全域層也要匯出",
+            content: pitfallBody,
+            actor: "build",
+          },
+          { env },
+        );
+      } finally {
+        db.close();
+      }
+
+      const result = exportCurrent({
+        outDir: join(homeRoot, "export"),
+        home,
+        createdAt: FIXED_CREATED_AT,
+        projectId: "native-project",
+      });
+
+      const missingSnapshot = result.warnings.some((warning) =>
+        warning.includes("KNOWLEDGE_SNAPSHOT_MISSING"),
+      );
+      expect(missingSnapshot).toBe(false);
+      const knowledge = readJsonLines(join(result.outDir, "knowledge", "index.jsonl"));
+      expect(knowledge.map((entry) => entry.knowledgeId)).toEqual([
+        "native-decision",
+        "native-global",
+      ]);
+      expect(
+        readFileSync(join(result.outDir, "knowledge", "files", "native-decision", "v1.md"), "utf8"),
+      ).toBe(decisionBody);
+      expect(
+        readFileSync(join(result.outDir, "knowledge", "files", "native-global", "v1.md"), "utf8"),
+      ).toBe(pitfallBody);
+      expect(validatePackage(result.outDir).manifest.source.kind).toBe("smilework-db");
+    });
   });
 
   test("CLI export 輸出合法套件並以 0 結束", async () => {

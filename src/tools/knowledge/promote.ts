@@ -327,6 +327,7 @@ export const tool = defineTool({
             pinned: projectEntry.pinned,
             source: projectEntry.source,
             tags: withTag(projectEntry.tags, fromTag),
+            scopePaths: projectEntry.scopePaths,
             content: current.content,
             actor: context.actor.name,
             actorModel: context.actor.model,
