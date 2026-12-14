@@ -11,6 +11,9 @@ export interface ToolContext {
   readonly actor: Actor;
   /** actor 未設定或 model 未設定時給人看的提示；已設定時是 null。 */
   readonly actorHint: string | null;
+  /** 伺服器建立時注入的隔離環境與工作目錄；未指定時工具可退回 process.env／process.cwd()。 */
+  readonly env?: NodeJS.ProcessEnv;
+  readonly cwd?: string;
   db(): Database;
   resolveProject(explicitPath?: string): ProjectContext;
   tryResolveProject(explicitPath?: string): ProjectContext | null;
