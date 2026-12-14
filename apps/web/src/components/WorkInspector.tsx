@@ -47,6 +47,122 @@ const VALID_NEXT_STATUSES: Record<WorkStatus, WorkStatus[]> = {
   cancelled: ["cancelled"],
 };
 
+const VALID_WORK_PRIORITIES: readonly WorkPriority[] = ["low", "normal", "high"];
+
+/** 舊資料可能留下 priority="medium" 這類目前 schema 不接受的值；載入時轉成最接近的合法選項。 */
+export function normalizePriority(value: string | null | undefined): WorkPriority {
+  if (VALID_WORK_PRIORITIES.includes(value as WorkPriority)) return value as WorkPriority;
+  if (value === "urgent" || value === "critical") return "high";
+  return "normal";
+}
+
+/** 結案引用的證據 ID：證據清單是舊到新排序，這裏取最新 3 筆而不是最舊 3 筆。 */
+export function latestEvidenceIds(evidence: readonly { evidenceId: string }[]): string[] {
+  return evidence.slice(-3).map((item) => item.evidenceId);
+}
+
+export type ContinuityEvidenceKind = "note" | "handoff" | "ruling";
+
+/**
+ * 新增證據的 PATCH 內容。刻意不帶 takeover：幫代理補一筆筆記不該把 owner 踢掉，
+ * 只有使用者明確按下「接手並儲存」才會送 takeover。
+ */
+export function buildEvidenceUpdate(input: {
+  expectedVersion: number;
+  kind: ContinuityEvidenceKind;
+  summary: string;
+  output: string;
+}): {
+  expectedVersion: number;
+  evidence: Array<{
+    kind: ContinuityEvidenceKind;
+    summary: string;
+    output?: string;
+    details?: Record<string, unknown>;
+  }>;
+} {
+  const summary = input.summary.trim();
+  const output = input.output.trim();
+  const details =
+    input.kind === "handoff"
+      ? { currentState: output || summary }
+      : input.kind === "ruling"
+        ? { decision: summary, rationale: output || "透過 SmileWork Studio 記錄" }
+        : undefined;
+  return {
+    expectedVersion: input.expectedVersion,
+    evidence: [
+      {
+        kind: input.kind,
+        summary,
+        output: output || undefined,
+        details,
+      },
+    ],
+  };
+}
+
+/** 純顯示區塊：最新交接與局部決策（rulings），與渲染測試共用。 */
+export function WorkContinuityPanel({
+  handoff,
+  rulings,
+}: Pick<WorkDetailPayload, "handoff" | "rulings">) {
+  return (
+    <>
+      <div className="evidence-card">
+        <strong className="card-heading">最新交接紀錄（handoff）</strong>
+        {!handoff ? (
+          <span className="field-hint">這筆工作還沒有交接紀錄。</span>
+        ) : (
+          <>
+            <div className="row-between">
+              <span>
+                <strong>{handoff.actor}</strong>
+                {handoff.actorModel ? ` (${handoff.actorModel})` : ""}
+              </span>
+              <span className="field-hint">{formatRelativeTime(handoff.createdAt)}</span>
+            </div>
+            <div className="card-text">{handoff.currentState}</div>
+            {handoff.decisions.length > 0 && (
+              <div className="field-hint">做過的決定：{handoff.decisions.join("；")}</div>
+            )}
+            {handoff.nextSteps.length > 0 && (
+              <div className="field-hint">下一步：{handoff.nextSteps.join("；")}</div>
+            )}
+            {handoff.unverified.length > 0 && (
+              <div className="field-hint">還沒驗證：{handoff.unverified.join("；")}</div>
+            )}
+          </>
+        )}
+      </div>
+
+      <div className="evidence-card">
+        <strong className="card-heading">局部決策（rulings，{rulings.length} 筆）</strong>
+        {rulings.length === 0 ? (
+          <span className="field-hint">這筆工作還沒有記錄決策。</span>
+        ) : (
+          rulings.map((ruling, index) => (
+            <div key={`${ruling.createdAt}:${index}`} className="card-text">
+              <div className="row-between">
+                <span>
+                  <strong>{ruling.actor}</strong>
+                  {ruling.actorModel ? ` (${ruling.actorModel})` : ""}
+                </span>
+                <span className="field-hint">{formatRelativeTime(ruling.createdAt)}</span>
+              </div>
+              <div>{ruling.decision}</div>
+              <div className="field-hint">理由：{ruling.rationale}</div>
+              {ruling.costIfWrong && (
+                <div className="field-hint">錯了會怎樣：{ruling.costIfWrong}</div>
+              )}
+            </div>
+          ))
+        )}
+      </div>
+    </>
+  );
+}
+
 /** 純顯示區塊：WorkInspector 與渲染測試共用同一份 run_telemetry 呈現。 */
 export function WorkTelemetryPanel({
   workId,
@@ -167,7 +283,7 @@ export function WorkInspector({
     setObjective(w.objective ?? "");
     setStatus(w.status);
     setOwner(w.owner);
-    setPriority((w.priority as WorkPriority) || "normal");
+    setPriority(normalizePriority(w.priority));
     setRisk(w.risk ?? "");
     setAcceptanceText(w.acceptance.join("\n"));
     setScopePathsText(w.scopePaths.join("\n"));
@@ -271,28 +387,16 @@ export function WorkInspector({
     setSaving(true);
     setConflictBanner(null);
     try {
-      const details =
-        evidenceKind === "handoff"
-          ? { currentState: evidenceOutput.trim() || evidenceSummary.trim() }
-          : evidenceKind === "ruling"
-            ? {
-                decision: evidenceSummary.trim(),
-                rationale: evidenceOutput.trim() || "透過 SmileWork Studio 記錄",
-              }
-            : undefined;
-
-      await api.updateWork(projectId, workId, {
-        expectedVersion: detail.work.version,
-        takeover: detail.work.status === "in_progress" ? true : undefined,
-        evidence: [
-          {
-            kind: evidenceKind,
-            summary: evidenceSummary.trim(),
-            output: evidenceOutput.trim() || undefined,
-            details,
-          },
-        ],
-      });
+      await api.updateWork(
+        projectId,
+        workId,
+        buildEvidenceUpdate({
+          expectedVersion: detail.work.version,
+          kind: evidenceKind,
+          summary: evidenceSummary,
+          output: evidenceOutput,
+        }),
+      );
       setEvidenceSummary("");
       setEvidenceOutput("");
       onNotify("已寫入證據紀錄。");
@@ -339,11 +443,11 @@ export function WorkInspector({
     setSaving(true);
     setConflictBanner(null);
     try {
-      const latestEvidenceIds = detail.evidence.slice(0, 3).map((e) => e.evidenceId);
+      const evidenceIds = latestEvidenceIds(detail.evidence);
       const acceptancePayload = detail.work.acceptance.map((criterion) => ({
         criterion,
         met: true,
-        evidenceIds: latestEvidenceIds,
+        evidenceIds,
       }));
       await api.completeWork(projectId, workId, {
         expectedVersion: detail.work.version,
@@ -600,6 +704,11 @@ export function WorkInspector({
                   <option value="normal">一般（normal）</option>
                   <option value="low">低（low）</option>
                 </select>
+                {!VALID_WORK_PRIORITIES.includes(w.priority as WorkPriority) && (
+                  <span className="field-hint">
+                    舊資料的優先級「{w.priority}」不在目前選項內，儲存時會轉為「{priority}」。
+                  </span>
+                )}
               </label>
             </div>
 
@@ -690,6 +799,8 @@ export function WorkInspector({
               loading={telemetryLoading}
               onOpenTranscript={onOpenTranscript}
             />
+
+            <WorkContinuityPanel handoff={detail.handoff} rulings={detail.rulings} />
 
             <div className="evidence-card">
               <strong className="card-heading">新增交接、決策或筆記</strong>

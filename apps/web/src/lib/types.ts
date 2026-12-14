@@ -140,26 +140,32 @@ export interface EventItem {
   createdAt: string;
 }
 
+/** 最新一筆交接紀錄；欄位與後端 loadWorkContinuity 的 WorkHandoff 一致。 */
+export interface WorkHandoffView {
+  currentState: string;
+  decisions: string[];
+  nextSteps: string[];
+  unverified: string[];
+  actor: string;
+  actorModel: string | null;
+  createdAt: string;
+}
+
+/** 執行過程中留下的局部決策；依發生順序回傳。 */
+export interface WorkRulingView {
+  decision: string;
+  rationale: string;
+  costIfWrong: string | null;
+  actor: string;
+  actorModel: string | null;
+  createdAt: string;
+}
+
 export interface WorkDetailPayload {
   work: WorkItemView;
   evidence: EvidenceView[];
-  handoff: {
-    summary: string;
-    actor: string;
-    createdAt: string;
-    currentState?: string;
-    decisions?: string[];
-    nextSteps?: string[];
-    unverified?: string[];
-  } | null;
-  rulings: Array<{
-    summary: string;
-    actor: string;
-    createdAt: string;
-    decision?: string;
-    rationale?: string;
-    costIfWrong?: string;
-  }>;
+  handoff: WorkHandoffView | null;
+  rulings: WorkRulingView[];
   relatedKnowledge: Array<{
     knowledgeId: string;
     type: string;
@@ -258,22 +264,75 @@ export interface SignalView {
   updatedBy: string | null;
 }
 
+/** `GET /api/transcripts/search` 的單筆命中片段；後端只回命中附近的文字，不回整則訊息。 */
 export interface TranscriptHit {
   source: string;
   sessionRef: string;
-  projectPath: string | null;
-  turn: number;
-  role: string;
-  snippet: string;
-  at: string | null;
-}
-
-export interface TranscriptTurn {
+  projectPath?: string;
   turn: number;
   role: string;
   text: string;
-  toolName: string | null;
-  at: string | null;
+  toolName?: string;
+  at?: string;
+}
+
+/** `GET /api/transcripts/session` 的單則訊息；同一回合可能有多筆工具呼叫。 */
+export interface TranscriptEntry {
+  turn: number;
+  role: string;
+  text: string;
+  toolName?: string;
+  at?: string;
+}
+
+export interface TranscriptIndexState {
+  ready: boolean;
+  building: boolean;
+  started: boolean;
+  lastIndexedAt: string | null;
+  /** 索引完成後才有辦法數出 session 數量。 */
+  sessions?: number;
+}
+
+export interface TranscriptWarning {
+  source: string;
+  message: string;
+  occurrences: number;
+}
+
+export interface TranscriptSearchFilters {
+  source: string | null;
+  project: string | null;
+  since: string | null;
+  limit: number;
+}
+
+/** `GET /api/transcripts/search` 的回應；欄位與後端 searchTranscripts 的 data 一致。 */
+export interface TranscriptSearchPayload {
+  query: string;
+  count: number;
+  results: TranscriptHit[];
+  hasMore: boolean;
+  indexing: boolean;
+  filters: TranscriptSearchFilters;
+  index: TranscriptIndexState;
+  warnings: TranscriptWarning[];
+}
+
+/** `GET /api/transcripts/session` 的回應；欄位與後端 readTranscriptSession 的 data 一致。 */
+export interface TranscriptSessionPayload {
+  sessionRef: string;
+  /** 索引沒有來源資訊時後端不回這個欄位。 */
+  source?: string;
+  projectPath: string | null;
+  fromTurn: number;
+  maxTurns: number;
+  maxChars: number;
+  entries: TranscriptEntry[];
+  returnedChars: number;
+  truncated: boolean;
+  truncatedBy: "turns" | "chars" | "rows" | null;
+  nextTurn: number | null;
 }
 
 export type DirtyScope = "projects" | "work" | "knowledge" | "signals" | "telemetry";
