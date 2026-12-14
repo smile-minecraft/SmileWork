@@ -371,4 +371,53 @@ describe("work_ready", () => {
       expect(ready.data.items.map((item: { id: string }) => item.id)).not.toContain(unscoped.id);
     });
   });
+
+  test("glob 對目錄的重疊不會漏報", async () => {
+    await withWorkTools(async (context) => {
+      const glob = expectOk(
+        await context.call("work_create", { title: "glob 範圍", scopePaths: ["src/**/*.ts"] }),
+      ).data.work;
+      const directory = expectOk(
+        await context.call("work_create", { title: "目錄範圍", scopePaths: ["src/work/"] }),
+      ).data.work;
+
+      const ready = expectOk(await context.call("work_ready", { disjointBatch: true }));
+      expect(ready.data.items.map((item: { id: string }) => item.id)).toEqual([glob.id]);
+      expect(ready.data.items.map((item: { id: string }) => item.id)).not.toContain(directory.id);
+    });
+  });
+
+  test("glob 對 glob 的重疊不會漏報", async () => {
+    await withWorkTools(async (context) => {
+      const broad = expectOk(
+        await context.call("work_create", { title: "大範圍", scopePaths: ["src/**/*.ts"] }),
+      ).data.work;
+      const narrow = expectOk(
+        await context.call("work_create", {
+          title: "小範圍",
+          scopePaths: ["src/work/**/*.ts"],
+        }),
+      ).data.work;
+
+      const ready = expectOk(await context.call("work_ready", { disjointBatch: true }));
+      expect(ready.data.items.map((item: { id: string }) => item.id)).toEqual([broad.id]);
+      expect(ready.data.items.map((item: { id: string }) => item.id)).not.toContain(narrow.id);
+    });
+  });
+
+  test("前綴相似但不同子樹的 scope 不誤報衝突", async () => {
+    await withWorkTools(async (context) => {
+      const glob = expectOk(
+        await context.call("work_create", { title: "相似前綴 glob", scopePaths: ["src/work*.ts"] }),
+      ).data.work;
+      const directory = expectOk(
+        await context.call("work_create", { title: "相似前綴目錄", scopePaths: ["src/work"] }),
+      ).data.work;
+
+      const ready = expectOk(await context.call("work_ready", { disjointBatch: true }));
+      expect(ready.data.items.map((item: { id: string }) => item.id).sort()).toEqual(
+        [glob.id, directory.id].sort(),
+      );
+    });
+  });
 });

@@ -483,4 +483,51 @@ describe("路徑連動驗證合約", () => {
       );
     });
   });
+
+  test("合約指定的 cwd 才算數：在別的目錄跑的驗證不能滿足 cwd 合約", async () => {
+    await withWorkTools(async (context) => {
+      writeScript(context, "verify", "exit 0");
+      writeFile(context, "packages/core/scripts/verify.sh", "#!/bin/sh\nexit 0\n", 0o755);
+      commitContractFixture(context, {
+        version: 1,
+        contracts: [
+          {
+            name: "核心套件",
+            paths: ["packages/core/**"],
+            required: [{ runner: "script", script: "verify", cwd: "packages/core" }],
+          },
+        ],
+      });
+      const work = await createWork(context, { scopePaths: ["packages/core"] });
+      const started = await claim(context, work);
+
+      await verifyScript(context, work.id);
+      const blocked = expectFail(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: started.version,
+          status: "review",
+        }),
+      );
+      expectContractRequired(blocked, "核心套件");
+
+      const verified = expectOk(
+        await context.call("verify_run", {
+          workId: work.id,
+          runner: "script",
+          script: "verify",
+          cwd: "packages/core",
+        }),
+      ).data;
+      expect(verified).toMatchObject({ passed: true });
+
+      expectOk(
+        await context.call("work_update", {
+          id: work.id,
+          expectedVersion: started.version,
+          status: "review",
+        }),
+      );
+    });
+  });
 });

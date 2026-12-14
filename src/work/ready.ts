@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { globMatchesPath } from "../knowledge/relevant.ts";
+import { scopePatternsOverlap } from "../shared/path-guard.ts";
 import { nowIso } from "../shared/time.ts";
 import type { WorkView } from "./crud.ts";
 import { leaseExpired, loadWorkViews } from "./crud.ts";
@@ -47,10 +47,6 @@ export interface ListReadyWorksResult {
 interface InProgressScope {
   work: WorkView;
   scopePaths: string[];
-}
-
-function pathsOverlap(left: string, right: string): boolean {
-  return globMatchesPath(left, right) || globMatchesPath(right, left);
 }
 
 /** 同專案進行中且填了 scopePaths 的工作；範圍為空的進行中工作不阻擋任何人。 */
@@ -108,7 +104,7 @@ function findScopeConflicts(
     const overlapping = [
       ...new Set(
         candidate.scopePaths.filter((candidatePath) =>
-          other.scopePaths.some((runningPath) => pathsOverlap(candidatePath, runningPath)),
+          other.scopePaths.some((runningPath) => scopePatternsOverlap(candidatePath, runningPath)),
         ),
       ),
     ];
@@ -126,7 +122,7 @@ function findScopeConflicts(
 function overlapsChosen(candidate: WorkView, chosen: readonly WorkView[]): boolean {
   return chosen.some((picked) =>
     candidate.scopePaths.some((candidatePath) =>
-      picked.scopePaths.some((pickedPath) => pathsOverlap(candidatePath, pickedPath)),
+      picked.scopePaths.some((pickedPath) => scopePatternsOverlap(candidatePath, pickedPath)),
     ),
   );
 }
