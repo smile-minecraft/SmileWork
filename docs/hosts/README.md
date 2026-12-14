@@ -93,6 +93,12 @@ bun /Users/you/src/SmileWork/src/cli/index.ts mcp
 
 `worker` 不含 `transcript_search`、`transcript_read`；`curator` 不含 `work_create`、`work_update`、`work_complete`、`work_review`、`work_ready`、`verify_run`。完整的工具名稱與數量由伺服器在連線時決定，宿主不需要自己過濾。
 
+### 工具標記
+
+21 個工具都帶 MCP `annotations`：`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint` 四個欄位都是布林值，registry 載入時就檢查齊全，`tools/list` 原樣帶回，三個 profile 一致；所有工具的 `openWorldHint` 都是 `false`（不連外網）。
+
+Managed MCP 依 `readOnlyHint` 與 `destructiveHint` 自動分類，只有 `readOnlyHint: true` 且 `destructiveHint: false` 才算唯讀。唯讀的 10 個是 `work_get`、`work_list`、`work_ready`、`status`、`signal_list`、`knowledge_search`、`knowledge_read`、`knowledge_history`、`transcript_search`、`transcript_read`；`work_update`、`work_complete` 與 `knowledge_write` 另標 `destructiveHint: true`。WorkBee 的 `scout`／`verifier` 工蜂只會拿到唯讀那組，細節見 [WorkBee](workbee.md)。
+
 ### 兩層設定檔
 
 使用者層設定放在 `SMILEWORK_HOME/config.jsonc`，可以選 profile，也可以停用個別工具：
