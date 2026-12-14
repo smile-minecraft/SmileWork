@@ -852,4 +852,157 @@ describe("SmileWork Web UI 知識落地", () => {
     expect(retired.status).toBe(200);
     expect(existsSync(skillFile)).toBe(false);
   });
+
+  function postJson(path: string, body: unknown): Promise<Response> {
+    return handleApiRequest(
+      new Request(`http://localhost${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-smilework-actor": "human" },
+        body: JSON.stringify(body),
+      }),
+      deps,
+    );
+  }
+
+  function getJson(path: string): Promise<Response> {
+    return handleApiRequest(new Request(`http://localhost${path}`), deps);
+  }
+
+  test("/api/signals 擋掉非法 scope 與沒有專案的查詢，不再變成 500", async () => {
+    const badScope = await getJson("/api/signals?scope=everywhere");
+    expect(badScope.status).toBe(400);
+    expect(((await badScope.json()) as { code: string }).code).toBe("INVALID_INPUT");
+
+    // scope=project／all 少了 projectId 以前會直接撞內部錯誤回 500。
+    for (const scope of ["project", "all"]) {
+      const missingProject = await getJson(`/api/signals?scope=${scope}`);
+      expect(missingProject.status).toBe(400);
+      expect(((await missingProject.json()) as { code: string }).code).toBe("INVALID_INPUT");
+    }
+
+    const unknownProject = await getJson("/api/signals?scope=all&projectId=proj-not-registered");
+    expect(unknownProject.status).toBe(404);
+    expect(((await unknownProject.json()) as { code: string }).code).toBe("PROJECT_NOT_FOUND");
+
+    const globalSignals = await getJson("/api/signals?scope=global");
+    expect(globalSignals.status).toBe(200);
+
+    const projectSignals = await getJson(`/api/signals?scope=all&projectId=${projectId}`);
+    expect(projectSignals.status).toBe(200);
+  });
+
+  test("/api/signals 拒絕會寫錯層的 scope 與 projectId 組合", async () => {
+    const projectWithoutProjectId = await postJson("/api/signals", {
+      scope: "project",
+      kind: "lesson",
+      content: "project 層沒有 projectId 不能落地。",
+    });
+    expect(projectWithoutProjectId.status).toBe(400);
+
+    const globalWithProjectId = await postJson("/api/signals", {
+      scope: "global",
+      projectId,
+      kind: "lesson",
+      content: "global 層不該掛在任何專案下面。",
+    });
+    expect(globalWithProjectId.status).toBe(400);
+
+    const unregisteredProject = await postJson("/api/signals", {
+      scope: "project",
+      projectId: "proj-not-registered",
+      kind: "lesson",
+      content: "未登記的專案不能寫入訊號。",
+    });
+    expect(unregisteredProject.status).toBe(404);
+
+    const written = db
+      .query<{ cnt: number }, []>("SELECT COUNT(*) AS cnt FROM signals")
+      .get();
+    expect(written?.cnt ?? 0).toBe(0);
+
+    const globalSignal = await postJson("/api/signals", {
+      scope: "global",
+      kind: "lesson",
+      content: "全域訊號不帶專案。",
+    });
+    expect(globalSignal.status).toBe(201);
+    const row = db
+      .query<{ project_id: string | null; scope: string }, []>(
+        "SELECT project_id, scope FROM signals ORDER BY rowid DESC LIMIT 1",
+      )
+      .get();
+    expect(row?.scope).toBe("global");
+    expect(row?.project_id).toBeNull();
+  });
+
+  // 直接寫 DB 才能控制 created_at；listWorks 依 created_at DESC 排序。
+  function insertWorkRow(workId: string, title: string, createdAt: string): void {
+    db.query(
+      `INSERT INTO work_items (
+         work_id, project_id, kind, title, status, resolution, owner, priority, risk,
+         version, created_at, updated_at, created_by, updated_by, completed_commit
+       ) VALUES (?, ?, 'task', ?, 'open', NULL, 'human', 'normal', 'low', 1, ?, ?, 'human', 'human', NULL)`,
+    ).run(workId, projectId, title, createdAt, createdAt);
+  }
+
+  test("工作搜尋先篩選再分頁，total 與回傳筆數才是真的", async () => {
+    insertWorkRow("work-oldest", "最早的工作 alpha", "2026-01-01T00:00:00.000Z");
+    insertWorkRow("work-middle", "中間的工作 beta", "2026-01-02T00:00:00.000Z");
+    insertWorkRow("work-newest", "最新的工作 gamma", "2026-01-03T00:00:00.000Z");
+
+    // limit=1 時若先套 SQL LIMIT，最舊的 alpha 根本輪不到，搜尋只會回空清單。
+    const searched = await getJson(
+      `/api/projects/${projectId}/works?search=alpha&limit=1`,
+    );
+    expect(searched.status).toBe(200);
+    const searchedData = ((await searched.json()) as {
+      data: { items: Array<{ id: string }>; total: number; nextCursor: string | null };
+    }).data;
+    expect(searchedData.items.map((item) => item.id)).toEqual(["work-oldest"]);
+    expect(searchedData.total).toBe(1);
+    expect(searchedData.nextCursor).toBeNull();
+
+    // 沒有搜尋條件時 total 仍是過濾後的總數，items 才是當頁裁切結果。
+    const paged = await getJson(`/api/projects/${projectId}/works?limit=2`);
+    const pagedData = ((await paged.json()) as {
+      data: { items: Array<{ id: string }>; total: number; nextCursor: string | null };
+    }).data;
+    expect(pagedData.items.map((item) => item.id)).toEqual(["work-newest", "work-middle"]);
+    expect(pagedData.total).toBe(3);
+    expect(pagedData.nextCursor).toBe("work-middle");
+  });
+
+  test("知識列表的 total 是過濾後的總數，不是被 limit 裁掉的筆數", async () => {
+    for (const index of [1, 2, 3]) {
+      const created = await postKnowledge("/api/knowledge", {
+        knowledgeId: `studio-cache-note-${index}`,
+        layer: "project",
+        projectId,
+        kind: "memory",
+        type: "reference",
+        title: `快取筆記 ${index}`,
+        description: "列表 total 必須是過濾後的總數",
+        content: `第 ${index} 則筆記，關鍵字是快取探針，用來驗證列表 total 與 limit 的順序。`,
+      });
+      expect(created.status).toBe(201);
+    }
+
+    const listed = await getJson(
+      `/api/knowledge?projectId=${projectId}&query=${encodeURIComponent("快取探針")}&limit=1`,
+    );
+    expect(listed.status).toBe(200);
+    const data = ((await listed.json()) as {
+      data: { items: unknown[]; total: number };
+    }).data;
+    expect(data.items).toHaveLength(1);
+    expect(data.total).toBe(3);
+
+    // 沒有下關鍵字時也回真實總數，只是 items 被 limit 裁切。
+    const unfiltered = await getJson(`/api/knowledge?projectId=${projectId}&limit=2`);
+    const unfilteredData = ((await unfiltered.json()) as {
+      data: { items: unknown[]; total: number };
+    }).data;
+    expect(unfilteredData.items).toHaveLength(2);
+    expect(unfilteredData.total).toBe(3);
+  });
 });

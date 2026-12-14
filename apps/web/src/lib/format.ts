@@ -97,7 +97,12 @@ export function splitComma(input: string): string[] {
     .filter(Boolean);
 }
 
-/** 遙測的 sessionId 是裸 ID；對話索引的 sessionRef 帶來源前綴。 */
-export function toTranscriptRef(sessionId: string): string {
-  return sessionId.includes(":") ? sessionId : `workbee:${sessionId}`;
+/**
+ * 遙測的 sessionId 是裸 ID；對話索引的 sessionRef 帶來源前綴。
+ * 前綴取自 run.harness（例如 workbee、claude、codex），沒有 harness 才退回 workbee。
+ */
+export function toTranscriptRef(sessionId: string, harness?: string | null): string {
+  if (sessionId.includes(":")) return sessionId;
+  const prefix = harness?.trim().toLowerCase() || "workbee";
+  return `${prefix}:${sessionId}`;
 }

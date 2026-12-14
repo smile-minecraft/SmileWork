@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Database } from "bun:sqlite";
@@ -32,19 +32,28 @@ export interface RunningWebAppServer {
   close: () => void;
 }
 
+/** 靜態資產必須存在且是一般檔案；目錄（例如 /assets）交給 Bun.file 只會讀出錯誤。 */
+function isStaticFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function resolveStaticAsset(staticDir: string, pathname: string): string | null {
-  if (!existsSync(staticDir)) return null;
-  const cleanPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const candidate = resolve(staticDir, cleanPath);
   const root = resolve(staticDir);
+  const cleanPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const candidate = resolve(root, cleanPath);
   if (candidate !== root && !candidate.startsWith(`${root}/`)) {
     return null;
   }
-  if (existsSync(candidate) && !candidate.endsWith("/")) {
+  // 目錄（例如 /assets）或是不存在的路徑都不能交給 Bun.file，先確認是一般檔案。
+  if (isStaticFile(candidate)) {
     return candidate;
   }
   const indexHtml = join(root, "index.html");
-  if (!pathname.includes(".") && existsSync(indexHtml)) {
+  if (!pathname.includes(".") && isStaticFile(indexHtml)) {
     return indexHtml;
   }
   return null;
