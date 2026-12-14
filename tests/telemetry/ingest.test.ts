@@ -1,11 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db/index.ts";
+import { resolveWorkbeeDataDir } from "../../src/shared/paths.ts";
 import { ingestTelemetry } from "../../src/telemetry/index.ts";
 import { insertTestProject, insertTestWorkItem } from "../helpers/db.ts";
+import { createGitRepo, createGitWorktree } from "../helpers/git.ts";
 import { withTempDir, withTempHome } from "../helpers/temp.ts";
 import { cleanEnvironment, parseJson, runCli } from "../cli/helpers.ts";
 
@@ -420,4 +431,304 @@ describe("telemetry ingest", () => {
       expect(parseJson<{ telemetry: { inserted: number } }>(again.stdout).telemetry.inserted).toBe(0);
     });
   }, 30_000);
+
+  test("WorkBee v0.4.0 巢狀格式會展開到對應欄位並從 tags 補齊歸屬", async () => {
+    await withTelemetryFixture(({ sourcePath, env, db }) => {
+      const projectId = insertTestProject(db, "proj-nested");
+      const workId = insertTestWorkItem(db, { projectId, workId: "work-nested" });
+
+      writeLines(sourcePath, [
+        JSON.stringify({
+          runId: "wb-nested",
+          sessionId: "session-nested",
+          harness: "workbee",
+          harnessVersion: "0.4.0",
+          model: "nested-model",
+          profile: "editor",
+          startedAt: "2026-12-04T00:00:00.000Z",
+          endedAt: "2026-12-04T00:05:00.000Z",
+          durationMs: 300_000,
+          stopReason: "completed",
+          steps: 7,
+          maxSteps: 24,
+          baseCommit: "1111111111111111111111111111111111111111",
+          completedCommit: "2222222222222222222222222222222222222222",
+          tokens: { input: 12_000, cacheRead: 3_000, cacheWrite: 500, output: 900 },
+          cache: {
+            promptCacheReadRatio: 0.25,
+            brokerCacheHits: 4,
+            brokerCacheMisses: 2,
+            brokerCacheRejections: 1,
+            prefixDriftCount: 3,
+          },
+          codeMode: { execCalls: 5, searchCalls: 2, hostCalls: 9 },
+          guardrails: {
+            preflightRejects: 1,
+            sandboxOomKills: 2,
+            sandboxTimeouts: 3,
+            outputSpillCount: 4,
+            policyDenies: 5,
+            loopBreakerTrips: 6,
+            compactionCount: 7,
+            execQueueWaitMs: 120,
+            ramThrottleMs: 45,
+          },
+          tags: { workId, projectId, planId: "plan-nested" },
+        }),
+      ]);
+
+      const report = ingestTelemetry({ env, db });
+
+      expect(report.warnings).toEqual([]);
+      expect(report.skipped).toBe(0);
+      expect(report.inserted).toBe(1);
+
+      const row = db
+        .query<
+          {
+            project_id: string | null;
+            work_id: string | null;
+            max_steps: number;
+            steps: number;
+            input_tokens: number;
+            cache_read_tokens: number;
+            cache_write_tokens: number;
+            output_tokens: number;
+            prefix_drift_count: number;
+            broker_cache_hits: number;
+            broker_cache_misses: number;
+            broker_cache_rejections: number;
+            codemode_search_calls: number;
+            codemode_exec_calls: number;
+            codemode_host_calls: number;
+            preflight_rejects: number;
+            sandbox_oom_kills: number;
+            sandbox_timeouts: number;
+            output_spill_count: number;
+            policy_denies: number;
+            loop_breaker_trips: number;
+            compaction_count: number;
+            exec_queue_wait_ms: number;
+            ram_throttle_ms: number;
+            base_commit: string | null;
+            completed_commit: string | null;
+            tags_json: string | null;
+          },
+          []
+        >(
+          `SELECT project_id, work_id, max_steps, steps,
+                  input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+                  prefix_drift_count, broker_cache_hits, broker_cache_misses, broker_cache_rejections,
+                  codemode_search_calls, codemode_exec_calls, codemode_host_calls,
+                  preflight_rejects, sandbox_oom_kills, sandbox_timeouts, output_spill_count,
+                  policy_denies, loop_breaker_trips, compaction_count, exec_queue_wait_ms, ram_throttle_ms,
+                  base_commit, completed_commit, tags_json
+             FROM run_telemetry WHERE run_id = 'wb-nested'`,
+        )
+        .get();
+
+      expect(row).toMatchObject({
+        project_id: "proj-nested",
+        work_id: "work-nested",
+        max_steps: 24,
+        steps: 7,
+        input_tokens: 12_000,
+        cache_read_tokens: 3_000,
+        cache_write_tokens: 500,
+        output_tokens: 900,
+        prefix_drift_count: 3,
+        broker_cache_hits: 4,
+        broker_cache_misses: 2,
+        broker_cache_rejections: 1,
+        codemode_search_calls: 2,
+        codemode_exec_calls: 5,
+        codemode_host_calls: 9,
+        preflight_rejects: 1,
+        sandbox_oom_kills: 2,
+        sandbox_timeouts: 3,
+        output_spill_count: 4,
+        policy_denies: 5,
+        loop_breaker_trips: 6,
+        compaction_count: 7,
+        exec_queue_wait_ms: 120,
+        ram_throttle_ms: 45,
+        base_commit: "1111111111111111111111111111111111111111",
+        completed_commit: "2222222222222222222222222222222222222222",
+      });
+      expect(JSON.parse(row?.tags_json ?? "{}")).toEqual({
+        workId: "work-nested",
+        projectId: "proj-nested",
+        planId: "plan-nested",
+      });
+    });
+  });
+
+  test("巢狀欄位優先於扁平欄位，缺少巢狀時退回扁平值", async () => {
+    await withTelemetryFixture(({ sourcePath, env, db }) => {
+      writeLines(sourcePath, [
+        telemetryLine({
+          runId: "wb-mixed",
+          inputTokens: 111,
+          extras: {
+            tokens: { input: 222 },
+            guardrails: { preflightRejects: 3 },
+            // 扁平欄位仍然有效：巢狀沒有提供的就吃扁平值。
+            outputTokens: 444,
+          },
+        }),
+      ]);
+
+      expect(ingestTelemetry({ env, db }).inserted).toBe(1);
+
+      const row = db
+        .query<{ input_tokens: number; output_tokens: number; preflight_rejects: number }, []>(
+          "SELECT input_tokens, output_tokens, preflight_rejects FROM run_telemetry WHERE run_id = 'wb-mixed'",
+        )
+        .get();
+      expect(row).toEqual({ input_tokens: 222, output_tokens: 444, preflight_rejects: 3 });
+    });
+  });
+
+  test("maxSteps = 0（unlimited）與 stalled／context_exhausted 停止原因不再被拒", async () => {
+    await withTelemetryFixture(({ sourcePath, env, db }) => {
+      writeLines(sourcePath, [
+        telemetryLine({ runId: "wb-unlimited", stopReason: "stalled", extras: { maxSteps: 0 } }),
+        telemetryLine({ runId: "wb-context", stopReason: "context_exhausted" }),
+        telemetryLine({ runId: "wb-default-steps" }),
+      ]);
+
+      const report = ingestTelemetry({ env, db });
+
+      expect(report.skipped).toBe(0);
+      expect(report.skippedReasons).toEqual([]);
+      expect(report.inserted).toBe(3);
+
+      const rows = db
+        .query<{ run_id: string; stop_reason: string; max_steps: number }, []>(
+          "SELECT run_id, stop_reason, max_steps FROM run_telemetry ORDER BY run_id",
+        )
+        .all();
+      expect(rows).toEqual([
+        { run_id: "wb-context", stop_reason: "context_exhausted", max_steps: 16 },
+        { run_id: "wb-default-steps", stop_reason: "completed", max_steps: 16 },
+        { run_id: "wb-unlimited", stop_reason: "stalled", max_steps: 0 },
+      ]);
+    });
+  });
+
+  test("輪替多次時依序補讀 .2 與 .1 直到命中 knownInode", async () => {
+    await withTelemetryFixture(({ dataDir, sourcePath, env, db }) => {
+      writeLines(sourcePath, [telemetryLine({ runId: "wb-a" })]);
+      expect(ingestTelemetry({ env, db }).inserted).toBe(1);
+
+      // 第一次輪替：現行檔（含 wb-a）變成 .1，新檔寫入 wb-mid。
+      appendFileSync(sourcePath, `${telemetryLine({ runId: "wb-b" })}\n`, "utf8");
+      renameSync(sourcePath, join(dataDir, "telemetry.jsonl.1"));
+      writeLines(sourcePath, [telemetryLine({ runId: "wb-mid" })]);
+
+      // 第二次輪替：knownInode 被推到 .2，.1 變成 wb-mid 的檔案。
+      renameSync(join(dataDir, "telemetry.jsonl.1"), join(dataDir, "telemetry.jsonl.2"));
+      renameSync(sourcePath, join(dataDir, "telemetry.jsonl.1"));
+      writeLines(sourcePath, [telemetryLine({ runId: "wb-c" })]);
+
+      const report = ingestTelemetry({ env, db });
+
+      expect(report.rotated).toBe(true);
+      expect(report.warnings).toEqual([]);
+      expect(report.skipped).toBe(0);
+      expect(report.duplicates).toBe(0);
+      expect(report.inserted).toBe(3);
+      expect(report.offset).toBe(readFileSync(sourcePath).length);
+
+      const ids = db
+        .query<{ run_id: string }, []>("SELECT run_id FROM run_telemetry ORDER BY run_id")
+        .all()
+        .map((row) => row.run_id);
+      expect(ids).toEqual(["wb-a", "wb-b", "wb-c", "wb-mid"]);
+    });
+  });
+
+  test("linked worktree 透過 gitLocationFor 反查已登記專案", async () => {
+    await withTelemetryFixture(async ({ root, sourcePath, env, db }) => {
+      const repo = await createGitRepo(join(root, "repo"));
+      const worktree = await createGitWorktree(repo, join(root, "repo-wt"), "feature/telemetry");
+      const now = new Date().toISOString();
+      db.query(
+        `INSERT INTO projects (project_id, common_dir, root_path, created_at, updated_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run("proj-git", realpathSync(join(repo, ".git")), realpathSync(repo), now, now, now);
+
+      writeLines(sourcePath, [
+        telemetryLine({ runId: "wb-worktree", projectRoot: worktree }),
+        // 不存在的目錄不會讓反查爆掉，仍然落成 NULL。
+        telemetryLine({ runId: "wb-missing-root", projectRoot: join(root, "not-a-repo") }),
+      ]);
+
+      const report = ingestTelemetry({ env, db });
+
+      expect(report.inserted).toBe(2);
+      expect(report.skipped).toBe(0);
+
+      const rows = db
+        .query<{ run_id: string; project_id: string | null }, []>(
+          "SELECT run_id, project_id FROM run_telemetry ORDER BY run_id",
+        )
+        .all();
+      expect(rows).toEqual([
+        { run_id: "wb-missing-root", project_id: null },
+        { run_id: "wb-worktree", project_id: "proj-git" },
+      ]);
+    });
+  });
+
+  test("resolveWorkbeeDataDir 讀取 WORKBEE_CONFIG 的 [storage] data_dir", async () => {
+    await withTempDir("workbee-config", async (root) => {
+      const home = join(root, "user-home");
+      const configDir = join(root, "config", "workbee");
+      mkdirSync(configDir, { recursive: true });
+      const configPath = join(configDir, "config.toml");
+      const tomlData = join(root, "toml-data");
+
+      // 空的 SMILEWORK_HOME 代表沒有 config.jsonc，讓 config.toml 成為第一順位。
+      const smileworkHome = join(root, "smilework-home");
+      mkdirSync(smileworkHome, { recursive: true });
+      const tomlOnlyEnv: NodeJS.ProcessEnv = {
+        HOME: home,
+        SMILEWORK_HOME: smileworkHome,
+        WORKBEE_CONFIG: configPath,
+      };
+
+      writeFileSync(
+        configPath,
+        ["# WorkBee 設定", "[storage]", `data_dir = "${tomlData}"`, "", "[broker]", "max_hits = 4", ""].join("\n"),
+        "utf8",
+      );
+      expect(resolveWorkbeeDataDir(tomlOnlyEnv, home)).toBe(tomlData);
+
+      // 單引號與 ~ 展開
+      writeFileSync(configPath, "[storage]\ndata_dir = '~/workbee-data'\n", "utf8");
+      expect(resolveWorkbeeDataDir(tomlOnlyEnv, home)).toBe(join(home, "workbee-data"));
+
+      // config.jsonc 與 WORKBEE_DATA_DIR 都優先於 config.toml
+      const jsoncData = join(root, "jsonc-data");
+      writeFileSync(join(smileworkHome, "config.jsonc"), `{ "workbeeDataDir": "${jsoncData}" }`, "utf8");
+      expect(
+        resolveWorkbeeDataDir(
+          { HOME: home, WORKBEE_CONFIG: configPath, SMILEWORK_HOME: smileworkHome },
+          home,
+        ),
+      ).toBe(jsoncData);
+      expect(
+        resolveWorkbeeDataDir(
+          {
+            HOME: home,
+            WORKBEE_CONFIG: configPath,
+            SMILEWORK_HOME: smileworkHome,
+            WORKBEE_DATA_DIR: join(root, "env-data"),
+          },
+          home,
+        ),
+      ).toBe(join(root, "env-data"));
+    });
+  });
 });
