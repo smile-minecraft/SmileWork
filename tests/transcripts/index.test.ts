@@ -7,20 +7,24 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  readSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { buildTranscriptIndex } from "../../src/transcripts/indexer.ts";
+import { buildTranscriptIndex, readFromOffset } from "../../src/transcripts/indexer.ts";
 import { acquireBuildLock, isBuildLockActive } from "../../src/transcripts/lock.ts";
 import { readTranscriptSession } from "../../src/transcripts/read.ts";
 import { searchTranscripts } from "../../src/transcripts/search.ts";
+import { SmileworkError } from "../../src/shared/errors.ts";
 import {
   appendJsonl,
   appendOpencodeMessages,
   claudeAssistant,
   claudeUser,
   countTableRows,
+  createOpencodeV1Database,
   createOpencodeV2Database,
   deleteOpencodeMessage,
   fixturePath,
@@ -895,6 +899,192 @@ describe("WorkBee 來源", () => {
       const entries = readIndexEntries(context.dbPath, "workbee:wb-worktree-1");
       expect(entries).toHaveLength(1);
       expect(entries[0]?.project_path).toBe("/work/alpha");
+    });
+  });
+});
+
+describe("索引邊界情況", () => {
+  test("來源檔案被刪除後清掉 sessions 孤兒列，讀取回 NOT_FOUND", async () => {
+    await withTranscriptEnv("deleted-source", async (context) => {
+      const file = await writeClaudeJsonl(context.fakeHome, "gone.jsonl", [
+        claudeUser("這份逐字稿之後會被 GC 刪掉", { sessionId: "claude-gone-1" }),
+      ]);
+      const env = {
+        ...context.env,
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "codex,opencode",
+      };
+
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+      expect(countTableRows(context.dbPath, "sessions", "claude")).toBe(1);
+      const before = readTranscriptSession(
+        { sessionRef: "claude:claude-gone-1" },
+        { env, dbPath: context.dbPath },
+      );
+      expect(before.ok).toBe(true);
+
+      // 來源檔被刪除（例如 WorkBee GC 清掉舊逐字稿）後，索引不能留下沒有 entries 的 sessions 列。
+      rmSync(file);
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+
+      expect(countTableRows(context.dbPath, "entries", "claude")).toBe(0);
+      expect(countTableRows(context.dbPath, "sessions", "claude")).toBe(0);
+
+      let missing: unknown;
+      try {
+        readTranscriptSession(
+          { sessionRef: "claude:claude-gone-1" },
+          { env, dbPath: context.dbPath },
+        );
+      } catch (error) {
+        missing = error;
+      }
+      expect(missing).toBeInstanceOf(SmileworkError);
+      expect((missing as SmileworkError).code).toBe("NOT_FOUND");
+    });
+  });
+
+  test("readFromOffset 遇到 short read 時讀滿目標長度，尾端不留 NUL bytes", async () => {
+    await withTranscriptEnv("short-read", async (context) => {
+      const path = join(context.root, "short-read.jsonl");
+      const content = '{"a":1}\n{"b":"second line"}\n';
+      writeFileSync(path, content, "utf8");
+      const size = statSync(path).size;
+
+      // 模擬 readSync 一次只回 5 bytes 的 short read。
+      const shortReader = (
+        fd: number,
+        buffer: Buffer,
+        offset: number,
+        length: number,
+        position: number,
+      ): number => readSync(fd, buffer, offset, Math.min(length, 5), position);
+
+      const buffer = readFromOffset(path, 0, size, shortReader);
+      expect(buffer.byteLength).toBe(size);
+      expect(buffer.toString("utf8")).toBe(content);
+      expect(buffer.includes(0)).toBe(false);
+
+      const partial = readFromOffset(path, 8, size, shortReader);
+      expect(partial.toString("utf8")).toBe(content.slice(8));
+
+      // size 比實際檔案長時（先遇到 EOF）只回傳讀到的位元組，不會補 NUL。
+      const eof = readFromOffset(path, 0, size + 32, shortReader);
+      expect(eof.byteLength).toBe(size);
+      expect(eof.includes(0)).toBe(false);
+    });
+  });
+
+  test("OpenCode v1 單一 part 損壞不會讓既有訊息的 turn 編號偏移", async () => {
+    await withTranscriptEnv("opencode-v1-corrupt-part", async (context) => {
+      const dbPath = join(context.xdgDataHome, "opencode", "opencode.db");
+      const baseTime = Date.parse("2026-11-07T08:00:00.000Z");
+      createOpencodeV1Database(dbPath, {
+        session: { id: "ses_legacy_part", directory: "/work/legacy", timeUpdated: baseTime },
+        messages: [
+          {
+            id: "msg_v1_user_1",
+            role: "user",
+            timeCreated: baseTime,
+            timeUpdated: baseTime,
+            data: { role: "user" },
+            parts: [
+              {
+                id: "part_1",
+                type: "text",
+                timeCreated: baseTime,
+                timeUpdated: baseTime,
+                data: { type: "text", text: "v1 first user message" },
+              },
+            ],
+          },
+          {
+            id: "msg_v1_user_2",
+            role: "user",
+            timeCreated: baseTime + 1_000,
+            timeUpdated: baseTime + 1_000,
+            data: { role: "user" },
+            parts: [
+              {
+                id: "part_2",
+                type: "text",
+                timeCreated: baseTime + 1_000,
+                timeUpdated: baseTime + 1_000,
+                data: { type: "text", text: "v1 second user message" },
+              },
+              {
+                id: "part_2_bad",
+                type: "text",
+                timeCreated: baseTime + 1_000,
+                timeUpdated: baseTime + 1_000,
+                data: { type: "text", text: "will be corrupted" },
+              },
+            ],
+          },
+          {
+            id: "msg_v1_user_3",
+            role: "user",
+            timeCreated: baseTime + 2_000,
+            timeUpdated: baseTime + 2_000,
+            data: { role: "user" },
+            parts: [
+              {
+                id: "part_3",
+                type: "text",
+                timeCreated: baseTime + 2_000,
+                timeUpdated: baseTime + 2_000,
+                data: { type: "text", text: "v1 third user message" },
+              },
+            ],
+          },
+        ],
+      });
+
+      // 單一 part 寫成壞 JSON，模擬 OpenCode v1 的個別 part 損壞。
+      const corrupt = new Database(dbPath);
+      try {
+        corrupt.query("UPDATE part SET data = ? WHERE id = ?").run("{not valid json", "part_2_bad");
+      } finally {
+        corrupt.close();
+      }
+
+      const env = {
+        ...context.env,
+        SMILEWORK_OPENCODE_DB: dbPath,
+        SMILEWORK_TRANSCRIPTS_DISABLED_SOURCES: "claude,codex,pi,workbee",
+      };
+
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+      const first = readIndexEntries(context.dbPath, "opencode:ses_legacy_part");
+      expect(first.map((entry) => [entry.origin, entry.turn])).toEqual([
+        ["msg_v1_user_1", 1],
+        ["msg_v1_user_2", 2],
+        ["msg_v1_user_3", 3],
+      ]);
+      expect(
+        readIndexWarnings(context.dbPath).some(
+          (warning) => warning.message === "OpenCode part 內容不是有效的 JSON",
+        ),
+      ).toBe(true);
+
+      // 損壞的 part 之後被更新，該訊息會重讀一次；既有訊息的 turn 不能被重排。
+      const touched = new Database(dbPath);
+      try {
+        touched.query("UPDATE part SET time_updated = ? WHERE id = ?").run(baseTime + 5_000, "part_2_bad");
+        touched.query("UPDATE session SET time_updated = ? WHERE id = ?").run(
+          baseTime + 5_000,
+          "ses_legacy_part",
+        );
+      } finally {
+        touched.close();
+      }
+
+      buildTranscriptIndex({ env, dbPath: context.dbPath });
+      const second = readIndexEntries(context.dbPath, "opencode:ses_legacy_part");
+      expect(second.map((entry) => [entry.origin, entry.turn])).toEqual([
+        ["msg_v1_user_1", 1],
+        ["msg_v1_user_2", 2],
+        ["msg_v1_user_3", 3],
+      ]);
     });
   });
 });

@@ -404,3 +404,31 @@ describe("第一次搜尋才建立索引", () => {
     });
   });
 });
+
+describe("搜尋分頁邊界", () => {
+  test("命中筆數剛好等於 limit 時 hasMore 為 false", async () => {
+    await withTranscriptEnv("search-has-more-boundary", async (context) => {
+      await writeClaudeJsonl(context.fakeHome, "boundary.jsonl", [
+        claudeUser("boundary marker alpha", { sessionId: "claude-boundary-1" }),
+        claudeUser("boundary marker beta", { sessionId: "claude-boundary-1" }),
+        claudeUser("boundary marker gamma", { sessionId: "claude-boundary-1" }),
+      ]);
+      buildTranscriptIndex({ env: context.env, dbPath: context.dbPath });
+
+      const exact = search(context, context.env, { query: "boundary marker", limit: 3 });
+      expect(exact.ok).toBe(true);
+      if (!exact.ok) return;
+      const exactData = exact.data as SearchData;
+      expect(exactData.results).toHaveLength(3);
+      expect(exactData.count).toBe(3);
+      expect(exactData.hasMore).toBe(false);
+
+      const fewer = search(context, context.env, { query: "boundary marker", limit: 2 });
+      expect(fewer.ok).toBe(true);
+      if (!fewer.ok) return;
+      const fewerData = fewer.data as SearchData;
+      expect(fewerData.results).toHaveLength(2);
+      expect(fewerData.hasMore).toBe(true);
+    });
+  });
+});

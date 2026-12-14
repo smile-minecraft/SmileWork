@@ -211,14 +211,17 @@ export function searchTranscripts(
   }
 
   try {
-    const results = runSearch(db, {
+    // 多查一筆來判斷是否真的還有下一頁；命中數剛好等於 limit 時不能誤報 hasMore。
+    const fetched = runSearch(db, {
       query,
-      limit,
+      limit: limit + 1,
       sources: enabledSources,
       project: projectFilter,
       since,
       excludeProjects: config.excludeProjects,
     });
+    const hasMore = fetched.length > limit;
+    const results = hasMore ? fetched.slice(0, limit) : fetched;
     const warnings = readWarnings(db, enabledSources);
     const sessions = countIndexSessions(db);
 
@@ -230,7 +233,7 @@ export function searchTranscripts(
         query,
         count: results.length,
         results,
-        hasMore: results.length >= limit,
+        hasMore,
         indexing: false,
         filters: {
           source: input.source ?? null,
