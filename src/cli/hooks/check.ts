@@ -106,11 +106,23 @@ export function parseAddedLines(diff: string): AddedLine[] {
   return added;
 }
 
+/**
+ * 讀暫存 diff 的共用前置參數：
+ * - `--no-ext-diff`：使用者設定 diff.external 時才不會整段輸出被換掉而漏檢。
+ * - `-c core.quotepath=off`：非 ASCII 路徑不跳脫，finding 才能回報真正的路徑。
+ */
+const DIFF_COMMAND_ARGS = [
+  "-c",
+  "core.quotepath=off",
+  "diff",
+  "--no-ext-diff",
+  "--no-color",
+] as const;
+
 function stagedAddedLines(projectPath: string): AddedLine[] {
   const diff = gitRaw(projectPath, [
-    "diff",
+    ...DIFF_COMMAND_ARGS,
     "--cached",
-    "--no-color",
     "--unified=0",
     "--diff-filter=ACMR",
   ]);
@@ -119,7 +131,7 @@ function stagedAddedLines(projectPath: string): AddedLine[] {
 
 function stagedFileNames(projectPath: string): string[] {
   const raw = gitRaw(projectPath, [
-    "diff",
+    ...DIFF_COMMAND_ARGS,
     "--cached",
     "--name-only",
     "-z",

@@ -113,17 +113,23 @@ function appendToBody(body: string, workId: string): string {
 
 /**
  * 把 trailer 接在訊息尾端；最後一段已是 trailer 區塊時直接續接。
- * 訊息含 git commit -v 的剪裁線時只動剪裁線之前的部分，剪裁線與其後的 diff 逐字接回，
- * 並把 trailer 放在尾端那段 # 說明註解之前；沒有剪裁線時行為不變。
+ * 只動剪裁線之前的部分，剪裁線與其後的 diff 逐字接回；trailer 一律放在尾端那段
+ * `#` 說明註解之前（一般 commit 與 commit -v 都一樣），這樣使用者把訊息留空時
+ * 註解前仍是空的，git 才會照常中止提交，不會因為尾端多出 trailer 而成立空提交。
  */
 export function appendTrailer(message: string, workId: string): string {
   const { head, rest } = splitAtScissors(message);
-  if (rest === "") return appendToBody(head, workId);
-
   const trimmedHead = head.replace(/\n+$/, "");
   const { body, comments } = splitTrailingComments(trimmedHead);
+
+  // 註解之前完全沒有訊息內容時不動訊息：留空想中止的提交要維持是空的。
+  if (body.trim() === "") return message;
+
+  // 沒有尾端註解時維持原本行為：直接接在剪裁線之前或整份訊息尾端。
+  if (comments === "") return `${appendToBody(head, workId)}${rest}`;
+
   const trailer = appendToBody(body, workId);
-  const commentBlock = comments === "" ? "" : `\n${comments.replace(/^\n+/, "")}`;
+  const commentBlock = `\n${comments.replace(/^\n+/, "")}`;
   return `${trailer}${commentBlock}${head.slice(trimmedHead.length)}${rest}`;
 }
 
@@ -188,6 +194,12 @@ export function applyWorkTrailer(options: TrailerOptions): TrailerDecision {
     return { applied: false, workId, reason: "already-present" };
   }
 
-  writeFileSync(options.messageFile, appendTrailer(message, workId), "utf8");
+  const updated = appendTrailer(message, workId);
+  if (updated === message) {
+    // 註解之前沒有訊息內容（使用者留空想中止提交），不要寫入任何東西。
+    return { applied: false, workId, reason: "empty-message" };
+  }
+
+  writeFileSync(options.messageFile, updated, "utf8");
   return { applied: true, workId, reason: "applied" };
 }

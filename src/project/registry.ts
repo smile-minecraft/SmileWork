@@ -284,6 +284,64 @@ export interface RelinkProjectResult {
 }
 
 /**
+ * 新位置若已經登記在別的專案底下，就不能讓 relink 接手：
+ * 輕則 worktree 唯一鍵直接炸開，重則靜默改寫其他專案的 worktree 紀錄。
+ */
+function assertWorktreeNotOwnedByAnotherProject(
+  db: Database,
+  previous: ProjectRecord,
+  next: ProjectContext,
+): void {
+  const owner = db
+    .query<{ project_id: string }, [string]>(
+      "SELECT project_id FROM project_worktrees WHERE worktree_path = ?",
+    )
+    .get(next.worktreePath);
+  if (owner === null || owner.project_id === previous.projectId) return;
+
+  throw new SmileworkError(
+    ERROR_CODES.projectIdConflict,
+    `新路徑已經登記在另一個專案：${next.worktreePath}`,
+    "確認新路徑是否正確；如果那是別的專案的 worktree，先移除重複的紀錄再重新執行 relink。",
+    {
+      worktreePath: next.worktreePath,
+      existingProjectId: owner.project_id,
+      previousProjectId: previous.projectId,
+    },
+  );
+}
+
+/** 把綁定在舊路徑（或它底下）的工作 worktree_path 換到新路徑；其他路徑原樣保留。 */
+function rebaseWorktreePath(path: string, oldRoot: string, newRoot: string): string {
+  const from = canonicalizePath(oldRoot);
+  const to = canonicalizePath(newRoot);
+  if (from === to) return path;
+
+  const current = canonicalizePath(path);
+  if (current === from) return to;
+  if (!current.startsWith(`${from}/`)) return path;
+  return `${to}${current.slice(from.length)}`;
+}
+
+/** relink 的交易包裝：把唯一鍵衝突換成可讀的結構化錯誤，其餘錯誤原樣往外丟。 */
+function runRelinkTransaction(db: Database, run: () => void): void {
+  try {
+    withImmediateTransaction(db, run);
+  } catch (error) {
+    if (error instanceof SmileworkError) throw error;
+    if (String(error).includes("UNIQUE constraint failed")) {
+      throw new SmileworkError(
+        ERROR_CODES.projectIdConflict,
+        "重新對應專案時與既有資料衝突。",
+        "先執行 smilework project list 確認新路徑是否已登記在其他專案，再決定要保留哪一筆。",
+        { detail: String(error) },
+      );
+    }
+    throw error;
+  }
+}
+
+/**
  * 找出這次 relink 要更換的舊 worktree 路徑。
  * - --from：以 canonical path 比對，/var 與 /private/var 會視為同一個位置。
  * - 搬移 main：common dir 改變，舊路徑就是 previous.rootPath。
@@ -378,7 +436,17 @@ export function relinkProject(db: Database, options: RelinkProjectOptions): Reli
   const oldWorktreePath = determineOldWorktreePath(previous, next, options.fromPath);
   const now = nowIso();
 
-  withImmediateTransaction(db, () => {
+  runRelinkTransaction(db, () => {
+    assertWorktreeNotOwnedByAnotherProject(db, previous, next);
+
+    // 既有工作綁定的 worktree 路徑要跟著搬，否則舊路徑不存在時驗證會報 INVALID_CWD。
+    const boundWorkItems = db
+      .query<{ work_id: string; worktree_path: string }, [string]>(
+        `SELECT work_id, worktree_path FROM work_items
+          WHERE project_id = ? AND worktree_path IS NOT NULL`,
+      )
+      .all(previous.projectId);
+
     db.query(
       `UPDATE projects
        SET project_id = ?, common_dir = ?, root_path = ?, updated_at = ?, last_seen_at = ?
@@ -405,6 +473,15 @@ export function relinkProject(db: Database, options: RelinkProjectOptions): Reli
          project_id = excluded.project_id,
          last_seen_at = excluded.last_seen_at`,
     ).run(next.projectId, next.worktreePath, now, now);
+
+    for (const item of boundWorkItems) {
+      const moved = rebaseWorktreePath(item.worktree_path, oldWorktreePath, next.worktreePath);
+      if (moved === item.worktree_path) continue;
+      db.query("UPDATE work_items SET worktree_path = ? WHERE work_id = ?").run(
+        moved,
+        item.work_id,
+      );
+    }
 
     // 這兩張表沒有專案外鍵，relink 時要自己搬，避免重送與稽核紀錄留在舊識別碼。
     db.query("UPDATE idempotency_keys SET project_id = ? WHERE project_id = ?").run(

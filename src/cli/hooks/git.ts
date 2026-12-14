@@ -3,11 +3,36 @@ import { statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { ERROR_CODES, SmileworkError } from "../../shared/errors.ts";
 
+/**
+ * git 在 hook、rebase -x 等情境會設定這些變數，讓 `git -C <path>` 改看別的 repo
+ * 或直接找不到 repo；呼叫子程序時一律不把它們傳下去。
+ */
+const GIT_ENVIRONMENT_VARS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+] as const;
+
+/** 複製一份環境變數，去掉會干擾 git 定位 repo 的變數。 */
+export function gitSubprocessEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const key of GIT_ENVIRONMENT_VARS) delete env[key];
+  return env;
+}
+
+/** node 的 execFileSync 預設只有 1 MiB 緩衝；大 diff 會 ENOBUFS，讓檢查靜默放行。 */
+export const GIT_OUTPUT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+
 /** 執行 git 並回傳原始輸出；保留結尾換行與 NUL，交給呼叫端解析。 */
 export function gitRaw(cwd: string, args: readonly string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    env: gitSubprocessEnv(),
+    maxBuffer: GIT_OUTPUT_MAX_BUFFER_BYTES,
   });
 }
 

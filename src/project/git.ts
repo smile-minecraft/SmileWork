@@ -23,10 +23,31 @@ function existingDirectory(input: string): string | null {
   }
 }
 
+/**
+ * git 在 hook、rebase -x 等情境會設定這些變數，讓 `git -C <path>` 改看別的 repo
+ * 或直接找不到 repo；解析專案位置時一律不把它們傳給子程序。
+ */
+const GIT_LOCATION_ENV_VARS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+] as const;
+
+/** 複製一份環境變數，去掉會干擾 git 定位 repo 的變數。 */
+export function gitSubprocessEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const key of GIT_LOCATION_ENV_VARS) delete env[key];
+  return env;
+}
+
 function gitOutput(cwd: string, args: readonly string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
+    env: gitSubprocessEnv(),
   }).trim();
 }
 

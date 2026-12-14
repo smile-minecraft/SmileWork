@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db/index.ts";
 import {
@@ -291,6 +291,235 @@ describe("project CLI", () => {
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("--id");
       expect(result.stderr).toContain("--from");
+    });
+  }, 30_000);
+
+  test("GIT_DIR 等 git 環境變數不會讓專案解析指向別的 repo", async () => {
+    await withTempDir("project-git-env", async (root) => {
+      const repo = await createGitRepo(join(root, "repo"));
+      const other = await createGitRepo(join(root, "other"));
+      const baseEnv = { ...process.env };
+
+      const clean = await runCli(
+        ["project", "list", "--project", repo, "--json"],
+        { ...baseEnv, SMILEWORK_HOME: join(root, "home-clean", ".smilework") },
+      );
+      expect(clean.exitCode).toBe(0);
+      const expected = parseJson<ProjectListPayload>(clean.stdout).projects[0];
+      expect(expected).toBeDefined();
+
+      // git hook 與 git rebase -x 會設定這些變數；子程序不能用它們改寫 -C 指定的位置。
+      const poisoned = await runCli(
+        ["project", "list", "--project", repo, "--json"],
+        {
+          ...baseEnv,
+          SMILEWORK_HOME: join(root, "home-poisoned", ".smilework"),
+          GIT_DIR: join(other, ".git"),
+          GIT_WORK_TREE: other,
+          GIT_INDEX_FILE: join(other, ".git", "index"),
+          GIT_COMMON_DIR: join(other, ".git"),
+        },
+      );
+      expect(poisoned.exitCode).toBe(0);
+      const hijacked = parseJson<ProjectListPayload>(poisoned.stdout).projects[0];
+      expect(hijacked?.projectId).toBe(expected?.projectId ?? "");
+      expect(hijacked?.worktrees).toContain(realpathSync(repo));
+      expect(hijacked?.worktrees).not.toContain(realpathSync(other));
+
+      // GIT_DIR 指向不存在的目錄時，不能把 git 專案誤判成路徑專案。
+      const missing = await runCli(
+        ["project", "list", "--project", repo, "--json"],
+        {
+          ...baseEnv,
+          SMILEWORK_HOME: join(root, "home-missing", ".smilework"),
+          GIT_DIR: join(root, "missing", ".git"),
+        },
+      );
+      expect(missing.exitCode).toBe(0);
+      const fallback = parseJson<ProjectListPayload>(missing.stdout).projects[0];
+      expect(fallback?.projectId).toBe(expected?.projectId ?? "");
+      expect(fallback?.commonDir).toBe(expected?.commonDir ?? "");
+    });
+  }, 30_000);
+
+  test("project relink 的布林旗標 --json 不吃掉後面的位置參數", async () => {
+    await withTempDir("project-relink-flag-order", async (root) => {
+      const home = join(root, "home", ".smilework");
+      const env = { ...process.env, SMILEWORK_HOME: home };
+      const originalPath = await createGitRepo(join(root, "repo-flag-order"));
+
+      const listed = await runCli(["project", "list", "--project", originalPath, "--json"], env);
+      expect(listed.exitCode).toBe(0);
+      const oldProjectId = parseJson<ProjectListPayload>(listed.stdout).projects[0]?.projectId ?? "";
+      expect(oldProjectId).not.toBe("");
+
+      const movedPath = join(root, "repo-flag-order-moved");
+      await moveDirectory(originalPath, movedPath);
+
+      // --json 出現在新路徑之前：布林旗標不能把 /new/path 當成自己的值。
+      const relinked = await runCli(
+        ["project", "relink", "--json", movedPath, "--id", oldProjectId],
+        env,
+      );
+      expect(relinked.exitCode).toBe(0);
+      const payload = parseJson<{ projectId: string; worktreePath: string }>(relinked.stdout);
+      expect(payload.worktreePath).toBe(realpathSync(movedPath));
+      expect(payload.projectId).not.toBe(oldProjectId);
+
+      const db = openDatabase({ home });
+      try {
+        const project = db
+          .query<{ root_path: string }, [string]>("SELECT root_path FROM projects WHERE project_id = ?")
+          .get(payload.projectId);
+        expect(project?.root_path).toBe(realpathSync(movedPath));
+      } finally {
+        db.close();
+      }
+    });
+  }, 30_000);
+
+  test("relink 遇到其他專案已登記的 worktree 時回結構化錯誤，不拋 SQLite UNIQUE", async () => {
+    await withTempDir("project-relink-worktree-conflict", async (root) => {
+      const home = join(root, "home", ".smilework");
+      const main = await createGitRepo(join(root, "main"));
+      const movable = await createGitWorktree(main, join(root, "movable"), "feature-a");
+      const target = await createGitWorktree(main, join(root, "target"), "feature-b");
+
+      const db = openDatabase({ home });
+      try {
+        const project = resolveProject({ explicitPath: main, env: {}, cwd: root });
+        registerProject(db, project);
+        registerProject(db, resolveProject({ explicitPath: movable, env: {}, cwd: root }));
+
+        const now = new Date().toISOString();
+        db.query(
+          `INSERT INTO projects (project_id, common_dir, root_path, created_at, updated_at, last_seen_at)
+           VALUES ('import-legacy', 'import:legacy', 'import:legacy', ?, ?, ?)`,
+        ).run(now, now, now);
+        db.query(
+          `INSERT INTO project_worktrees (project_id, worktree_path, git_dir, created_at, last_seen_at)
+           VALUES ('import-legacy', ?, NULL, ?, ?)`,
+        ).run(realpathSync(target), now, now);
+
+        // 舊 worktree 已經不存在，determineOldWorktreePath 會選它當作要搬的來源。
+        const movablePath = realpathSync(movable);
+        rmSync(movable, { recursive: true, force: true });
+
+        expect(() =>
+          relinkProject(db, { newPath: target, projectId: project.projectId }),
+        ).toThrow(expect.objectContaining({ code: "PROJECT_ID_CONFLICT" }));
+
+        const owner = db
+          .query<{ project_id: string }, [string]>(
+            "SELECT project_id FROM project_worktrees WHERE worktree_path = ?",
+          )
+          .get(realpathSync(target));
+        expect(owner?.project_id).toBe("import-legacy");
+        const worktrees = db
+          .query<{ worktree_path: string }, [string]>(
+            "SELECT worktree_path FROM project_worktrees WHERE project_id = ? ORDER BY worktree_path",
+          )
+          .all(project.projectId);
+        expect(worktrees.map((row) => row.worktree_path)).toEqual([
+          realpathSync(main),
+          movablePath,
+        ]);
+      } finally {
+        db.close();
+      }
+    });
+  }, 30_000);
+
+  test("relink 不會靜默接管其他專案已登記的 worktree", async () => {
+    await withTempDir("project-relink-worktree-hijack", async (root) => {
+      const home = join(root, "home", ".smilework");
+      const repo = await createGitRepo(join(root, "hijack-repo"));
+
+      const db = openDatabase({ home });
+      try {
+        const now = new Date().toISOString();
+        const insertProject = db.query(
+          `INSERT INTO projects (project_id, common_dir, root_path, created_at, updated_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        // 匯入專案：root_path 是佔位字串，沒有任何 worktree 紀錄。
+        insertProject.run("import-imported", "import:imported", "import:imported", now, now, now);
+        insertProject.run("import-owner", "import:owner", "import:owner", now, now, now);
+        db.query(
+          `INSERT INTO project_worktrees (project_id, worktree_path, git_dir, created_at, last_seen_at)
+           VALUES ('import-owner', ?, NULL, ?, ?)`,
+        ).run(realpathSync(repo), now, now);
+
+        expect(() =>
+          relinkProject(db, { newPath: repo, projectId: "import-imported" }),
+        ).toThrow(expect.objectContaining({ code: "PROJECT_ID_CONFLICT" }));
+
+        const owner = db
+          .query<{ project_id: string }, [string]>(
+            "SELECT project_id FROM project_worktrees WHERE worktree_path = ?",
+          )
+          .get(realpathSync(repo));
+        expect(owner?.project_id).toBe("import-owner");
+        const projects = db
+          .query<{ project_id: string }, []>("SELECT project_id FROM projects ORDER BY project_id")
+          .all();
+        expect(projects.map((row) => row.project_id)).toEqual(["import-imported", "import-owner"]);
+      } finally {
+        db.close();
+      }
+    });
+  }, 30_000);
+
+  test("relink 搬移專案後同步更新既有工作綁定的 worktree_path", async () => {
+    await withTempDir("project-relink-work-items", async (root) => {
+      const home = join(root, "home", ".smilework");
+      const env = { ...process.env, SMILEWORK_HOME: home };
+      const originalPath = await createGitRepo(join(root, "repo-bind"));
+      const nested = join(originalPath, "packages", "app");
+      mkdirSync(nested, { recursive: true });
+
+      const listed = await runCli(["project", "list", "--project", originalPath, "--json"], env);
+      expect(listed.exitCode).toBe(0);
+      const oldProjectId = parseJson<ProjectListPayload>(listed.stdout).projects[0]?.projectId ?? "";
+
+      const db = openDatabase({ home });
+      try {
+        const now = new Date().toISOString();
+        const insertWork = db.query(
+          `INSERT INTO work_items
+             (work_id, project_id, kind, title, status, owner, priority, created_at, updated_at, created_by, updated_by, worktree_path)
+           VALUES (?, ?, 'task', '綁定的工作', 'in_progress', 'build', 'normal', ?, ?, 'build', 'build', ?)`,
+        );
+        insertWork.run("work-bound-root", oldProjectId, now, now, realpathSync(originalPath));
+        insertWork.run("work-bound-nested", oldProjectId, now, now, realpathSync(nested));
+        insertWork.run("work-bound-elsewhere", oldProjectId, now, now, join(root, "elsewhere-worktree"));
+      } finally {
+        db.close();
+      }
+
+      const movedPath = join(root, "repo-bind-moved");
+      await moveDirectory(originalPath, movedPath);
+
+      const relinked = await runCli(
+        ["project", "relink", movedPath, "--id", oldProjectId, "--json"],
+        env,
+      );
+      expect(relinked.exitCode).toBe(0);
+
+      const checkDb = openDatabase({ home });
+      try {
+        const rows = checkDb
+          .query<{ work_id: string; worktree_path: string | null }, []>(
+            "SELECT work_id, worktree_path FROM work_items ORDER BY work_id",
+          )
+          .all();
+        const bound = new Map(rows.map((row) => [row.work_id, row.worktree_path]));
+        expect(bound.get("work-bound-root")).toBe(realpathSync(movedPath));
+        expect(bound.get("work-bound-nested")).toBe(join(realpathSync(movedPath), "packages", "app"));
+        expect(bound.get("work-bound-elsewhere")).toBe(join(root, "elsewhere-worktree"));
+      } finally {
+        checkDb.close();
+      }
     });
   }, 30_000);
 });
