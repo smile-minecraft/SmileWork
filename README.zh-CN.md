@@ -11,7 +11,7 @@
 
 SmileWork 通过 stdio 连接 Claude Code、OpenCode、Codex、Pi 与 WorkBee 等 AI 编程宿主，让同一个项目的工作、服务器验证证据、版本化知识、运行遥测与跨宿主对话索引由同一份 SQLite 数据库管理（保存在 `~/.smilework/`）。服务器本身不调用 LLM，也不联网。
 
-当前版本为 0.5.0。使用 `bun add -g smilework` 安装后运行 `smilework`，也可以从源码运行。
+当前版本为 0.6.0。使用 `bun add -g smilework` 安装后运行 `smilework`，也可以从源码运行。
 
 ## 提供什么
 
